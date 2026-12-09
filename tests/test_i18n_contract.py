@@ -84,6 +84,16 @@ def test_translation_formats_dynamic_copy_and_partial_locale_falls_back() -> Non
         set_locale(original)
 
 
+def test_aihubmix_task_permission_error_points_to_account_setting() -> None:
+    error = 'BANANAPRISM_API_ERROR:{"provider":"aihubmix","category":"async_not_enabled","status":403}'
+    message = user_error_text(error)
+    assert "https://console.aihubmix.com/async-tasks" in message
+    assert all(word in message for word in ("创建图片任务", "同步", "API Key 所属账户", "手动重试", "未自动重试"))
+    assert "OpenRouter" in message
+    # A regular permission/billing error should not tell users to enable tasks.
+    assert "async-tasks" not in user_error_text(error.replace("async_not_enabled", "http"))
+
+
 def test_unknown_translation_key_is_an_explicit_error() -> None:
     with pytest.raises(KeyError, match="unknown UI text key"):
         tr("missing.key")

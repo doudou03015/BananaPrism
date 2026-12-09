@@ -270,6 +270,8 @@ class ImageService(QObject):
                 reply.deleteLater()
             return
         self._reply = reply
+        if hasattr(reply, "setReadBufferSize"):
+            reply.setReadBufferSize(min(256 * 1024, self._max_response_bytes + 1))
         reply.readyRead.connect(lambda r=reply: self._read_available(r))
         reply.finished.connect(lambda r=reply: self._reply_finished(r))
         if self._stage == "api" and hasattr(reply, "uploadProgress"):
@@ -338,6 +340,9 @@ class ImageService(QObject):
             job_id = self._job_id
             received_value = int(received)
             total_value = int(total)
+            if max(received_value, total_value) > self._max_response_bytes:
+                self._finish(TerminalState.ERROR, "Network response exceeds the configured size limit")
+                return
             if received_value > self._last_download_bytes:
                 self._last_download_bytes = received_value
                 self._touch_transport_timeout(reply)
@@ -351,7 +356,7 @@ class ImageService(QObject):
     def _metadata_changed(self, reply: Any) -> None:
         if reply is not self._reply or self._job_id is None:
             return
-        raw_length = bytes(reply.rawHeader(b"Content-Length"))
+        raw_length = bytes(reply.rawHeader("Content-Length"))
         if raw_length:
             try:
                 length = int(raw_length)
@@ -372,6 +377,9 @@ class ImageService(QObject):
             job_id = self._job_id
             self._touch_transport_timeout(reply)
             next_size = len(self._buffer) + len(chunk)
+            if next_size > self._max_response_bytes:
+                self._finish(TerminalState.ERROR, "Network response exceeds the configured size limit")
+                return
             self._buffer.extend(chunk)
             self._last_download_bytes = max(self._last_download_bytes, next_size)
             if self._progress_stage != "downloading":
@@ -381,11 +389,6 @@ class ImageService(QObject):
                 )
                 if reply is not self._reply or self._job_id != job_id:
                     return
-        if len(self._buffer) > self._max_response_bytes:
-            self._finish(
-                TerminalState.ERROR,
-                "Network response exceeds the configured size limit",
-            )
 
     def _reply_finished(self, reply: Any) -> None:
         if reply is not self._reply or self._job_id is None:
@@ -407,13 +410,17 @@ class ImageService(QObject):
             target = reply.attribute(QNetworkRequest.Attribute.RedirectionTargetAttribute)
             if target and status in {301, 302, 303, 307, 308}:
                 original = self._remote_original_url or ""
-                next_url = QUrl(original).resolved(QUrl(target)).toString()
+                next_url = QUrl(original).resolved(QUrl(target)).toString(
+                    QUrl.ComponentFormattingOption.FullyEncoded
+                )
                 redirects = int(reply.property("banana_redirect_count") or 0)
+                # Once a hop is anonymous (e.g. a CDN), never add the key back.
+                was_authorized = bool(reply.property("banana_content_authorized"))
                 self._release_reply(reply)
                 if redirects >= self._max_redirects:
                     self._finish(TerminalState.ERROR, "Too many remote image redirects")
                 else:
-                    self._begin_remote_download(next_url, redirects + 1)
+                    self._begin_remote_download(next_url, redirects + 1, was_authorized)
                 return
 
         self._release_reply(reply)
@@ -423,11 +430,15 @@ class ImageService(QObject):
         # available; checking reply.error() first used to hide useful 401/402/429
         # provider messages behind a generic "network request failed" notice.
         if stage == "api" and status and status != 200:
+            async_not_enabled = (
+                status == 403 and self._api_request is not None
+                and self._api_request.aihubmix_media and ApiClient.is_async_not_enabled(data)
+            )
             self._finish(
                 TerminalState.ERROR,
                 self._provider_error(
-                    "http",
-                    ApiClient._error_detail(data),
+                    "async_not_enabled" if async_not_enabled else "http",
+                    "" if async_not_enabled else ApiClient._error_detail(data),
                     status=status,
                 ),
             )
@@ -463,6 +474,7 @@ class ImageService(QObject):
                 assert self._api_request is not None
                 parsed = ApiClient.parse_response(
                     provider=self._api_request.provider,
+                    aihubmix_media=self._api_request.aihubmix_media,
                     body=data,
                     status_code=status,
                     max_response_bytes=self._max_response_bytes,
@@ -491,11 +503,18 @@ class ImageService(QObject):
             else:
                 self._finish(TerminalState.ERROR, self._safe_error(exc))
 
-    def _begin_remote_download(self, url: str, redirect_count: int) -> None:
+    def _begin_remote_download(
+        self, url: str, redirect_count: int, allow_content_auth: bool = True
+    ) -> None:
         if self._job_id is None:
             return
         try:
             host, _port = validate_remote_image_url_syntax(url)
+            authorization = None
+            if allow_content_auth and self._api_request and self._parsed_result:
+                authorization = self._api_request.content_authorization(
+                    url, self._parsed_result.aihubmix_task_id
+                )
         except UnsafeImageUrlError as exc:
             self._finish(TerminalState.ERROR, self._safe_error(exc))
             return
@@ -511,6 +530,8 @@ class ImageService(QObject):
         self._stage = "resolving"
         self._progress_stage = "downloading"
         self.progress_stage.emit(job_id, "downloading", 0, -1)
+        if self._job_id != job_id:
+            return  # a progress handler cancelled (and may have started another job)
         self._timeout.start(self._remote_timeout_ms)
 
         def resolved(result: Sequence[str] | Exception) -> None:
@@ -521,7 +542,7 @@ class ImageService(QObject):
                 return
             try:
                 addresses = ensure_public_addresses(result)
-                self._start_pinned_download(url, host, addresses[0], redirect_count)
+                self._start_pinned_download(url, host, addresses[0], redirect_count, authorization)
             except Exception as exc:
                 self._finish(TerminalState.ERROR, self._safe_error(exc))
 
@@ -543,15 +564,30 @@ class ImageService(QObject):
         QHostInfo.lookupHost(host, completed)
 
     def _start_pinned_download(
-        self, original_url: str, original_host: str, address: str, redirect_count: int
+        self, original_url: str, original_host: str, address: str, redirect_count: int,
+        authorization: str | None,
     ) -> None:
         parsed = urlsplit(original_url)
         self._timeout.stop()
         pinned = QUrl(original_url)
         pinned.setHost(address)
         request = self._make_request(pinned, self._remote_timeout_ms)
+        # Qt's HTTP/2 :authority is derived from the URL (the pinned IP),
+        # not our Host header. Use HTTP/1.1 so the intended virtual host gets
+        # the request; the trusted hostname remains the TLS verification name.
+        request.setAttribute(QNetworkRequest.Attribute.Http2AllowedAttribute, False)
 
-        host_header = original_host
+        # The network URL uses a pinned IP. Avoid ambient auth/cookies cached
+        # for that address; send exactly the scoped bearer, if authorized.
+        for attr in (
+            QNetworkRequest.Attribute.AuthenticationReuseAttribute,
+            QNetworkRequest.Attribute.CookieLoadControlAttribute,
+            QNetworkRequest.Attribute.CookieSaveControlAttribute,
+        ):
+            request.setAttribute(attr, QNetworkRequest.LoadControl.Manual.value)
+        if authorization:
+            request.setRawHeader(b"Authorization", authorization.encode("utf-8"))
+        host_header = f"[{original_host}]" if ":" in original_host else original_host
         if parsed.port and parsed.port != 443:
             host_header = f"{host_header}:{parsed.port}"
         request.setRawHeader(b"Host", host_header.encode("idna"))
@@ -564,12 +600,13 @@ class ImageService(QObject):
         self._buffer.clear()
         reply = self._manager.get(request)
         reply.setProperty("banana_redirect_count", redirect_count)
+        reply.setProperty("banana_content_authorized", bool(authorization))
         self._attach_reply(reply, self._remote_timeout_ms)
 
     def _complete_remote_download(self, data: bytes, status: int, reply: Any) -> None:
         if status != 200:
             raise ApiClientError(f"Remote image returned HTTP {status}")
-        content_type = bytes(reply.rawHeader(b"Content-Type")).decode(
+        content_type = bytes(reply.rawHeader("Content-Type")).decode(
             "ascii", "ignore"
         )
         if not content_type.lower().startswith("image/"):

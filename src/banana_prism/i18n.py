@@ -14,6 +14,8 @@ from types import MappingProxyType
 
 from PySide6.QtCore import QCoreApplication
 
+from banana_prism.constants import AIHUBMIX_TASK_SETTINGS_URL
+
 
 DEFAULT_LOCALE = "zh_CN"
 TRANSLATION_CONTEXT = "BananaPrism.UI"
@@ -25,10 +27,9 @@ _ZH_CN = {
     "app.brand_mark": "BANANA\nPRISM",
     "app.brand_name": "BananaPrism",
     "app.subtitle": "AI 图像生成与局部编辑工作室",
-    "model.gemini_31_flash": "Nano Banana 2（Gemini 3.1 Flash Image）",
-    "model.gemini_25_flash": "Nano Banana（Gemini 2.5 Flash Image）",
-    "model.gemini_3_pro": "Nano Banana Pro（Gemini 3 Pro Image）",
-    "model.gemini_nano_banana_21": "Nano Banana 2.1（Gemini Nano Banana 2.1）",
+    "model.nano_banana_3": "Gemini Nano Banana 3",
+    "model.nano_banana_21": "Gemini Nano Banana 2.1",
+    "model.gemini_31_flash": "Gemini 3.1 Flash Image",
     "application.startup_failed.title": "BananaPrism 启动失败",
     "application.startup_failed.body": (
         "BananaPrism 无法安全启动。配置迁移或凭据存储未完成，旧配置未被删除。\n\n"
@@ -72,6 +73,11 @@ _ZH_CN = {
     "error.api.timeout": "网络请求超时，请稍后重试。",
     "error.api.provider_http": "{provider} 返回 HTTP {status}：{detail}",
     "error.api.provider_http_empty": "{provider} 返回 HTTP {status}，请求未完成。",
+    "error.api.async_not_enabled": (
+        "AiHubMix 拒绝创建图片任务（HTTP 403，async_not_enabled）。同步出图也需要「异步任务」权限。"
+        "请用 API Key 所属账户打开 {settings_url}，开启后手动重试。"
+        "已开启仍报错？请核对当前预设的账户。也可手动切到 OpenRouter 使用同一模型。此次请求未自动重试。"
+    ),
     "error.api.provider_dns": (
         "{provider} DNS 解析失败，请检查网络、DNS 和服务商接口地址。{detail}"
     ),
@@ -118,7 +124,7 @@ _ZH_CN = {
     "api_preset.placeholder.enter_key": "输入 API Key",
     "api_preset.field.name": "预设名称",
     "api_preset.field.provider": "服务商",
-    "api_preset.field.endpoint": "API 基础地址",
+    "api_preset.field.endpoint": "接口地址",
     "api_preset.note.security": "密钥应由安全存储服务保存；此窗口不会把密钥写入普通设置或日志。",
     "api_preset.error.missing_name.title": "缺少名称",
     "api_preset.error.missing_name.body": "请输入预设名称。",
@@ -271,6 +277,12 @@ _ZH_CN = {
     "main.card.parameters": "请求参数 · 两种模式共用",
     "main.field.api_preset": "API 预设",
     "main.field.model": "模型",
+    "main.model.google_release_date": "Google 正式发布：{google_date}",
+    "main.model.aihubmix_media_access": (
+        '同步出图也需为 API Key 所属账户开启「异步任务」。<br>'
+        '<a href="{settings_url}" style="color: #bcb3ff;">打开 AiHubMix 账户设置</a>'
+    ),
+    "main.model.release_dates": "Google 正式发布：{google_date}\n{provider} 标注发布日期：{platform_date}",
     "main.field.output_size": "输出尺寸",
     "main.field.output_ratio": "输出比例",
     "main.field.output_format": "输出格式",
@@ -340,6 +352,7 @@ _ZH_CN = {
     "main.job.running": "正在{operation}…",
     "main.job.started": "开始{operation} · {model} · {size} · {ratio}",
     "main.job.openrouter_images_api": "OpenRouter 4K 使用官方 Images API；该接口返回图片，但不提供模型文字说明。",
+    "main.job.aihubmix_images_api": "当前模型使用 AiHubMix 图片接口，仅返回图片，不提供模型文字说明。",
     "main.job.not_started": "请求未启动：{reason}",
     "main.service.busy": "服务忙",
     "main.result.decode_failed": "服务返回的图片无法解码",
@@ -377,6 +390,7 @@ _ZH_CN = {
     "main.queue.no_pending": "队列中没有待执行任务。",
     "main.queue.completed": "队列已完成。",
     "main.queue.snapshot_missing": "队列使用的 API 预设已不存在",
+    "main.queue.model_unavailable": "队列使用的模型已不可用，任务未发送",
     "main.queue.unsupported_size": "入队尺寸不受该模型支持，任务未发送",
     "main.queue.running_task_missing": "运行中的队列任务已丢失，队列已安全暂停",
     "main.queue.dispatch_failed": "队列任务未能启动",
@@ -502,6 +516,8 @@ def _provider_diagnostic_text(detail: str) -> str | None:
     raw_detail = " ".join(str(payload.get("detail", "")).split())[:300]
     detail_suffix = f" 详情：{raw_detail}" if raw_detail else ""
 
+    if category == "async_not_enabled" and provider == "AiHubMix":
+        return tr("error.api.async_not_enabled", settings_url=AIHUBMIX_TASK_SETTINGS_URL)
     if category == "http":
         try:
             status = int(payload.get("status", 0))

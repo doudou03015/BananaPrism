@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from banana_prism.constants import DEFAULT_MODEL_INDEX, MODELS
+from banana_prism.constants import DEFAULT_MODEL_KEY
 from banana_prism.services.auth_service import (
     LEGACY_PBKDF2_ITERATIONS,
     PBKDF2_ITERATIONS,
@@ -153,9 +153,70 @@ def test_preset_provider_change_requires_new_key_and_failed_settings_commit_roll
     assert settings.get_api_key("preset_0") == "original-key"
 
 
+@pytest.mark.parametrize(
+    ("legacy_index", "expected_key"),
+    [
+        (0, DEFAULT_MODEL_KEY),
+        (1, DEFAULT_MODEL_KEY),
+        (2, DEFAULT_MODEL_KEY),
+        (3, "gemini-nano-banana-2.1"),
+    ],
+)
+def test_v1_model_index_upgrade_keeps_presets_and_encrypted_store(
+    tmp_path: Path, legacy_index: int, expected_key: str,
+) -> None:
+    store, settings = make_services(tmp_path)
+    preset = settings.upsert_preset("Primary", "aihubmix", "existing-key", make_active=True)
+    settings.last_output_format = "jpeg"
+    settings.last_output_dpi = 150
+    previous_secrets = store.path.read_bytes()
+    previous = json.loads(settings.path.read_text(encoding="utf-8"))
+    previous["last_model_key"] = expected_key
+    old = {name: value for name, value in previous.items() if name != "last_model_key"}
+    old["last_model_index"] = legacy_index
+    # Older profiles may not yet have persisted this optional preference.
+    assert old.pop("last_annotation_color") == "red"
+    settings.path.write_text(json.dumps(old), encoding="utf-8")
+
+    reloaded = SettingsService(tmp_path, secret_store=store, auto_migrate=False)
+    assert reloaded.last_model_key == expected_key
+    assert reloaded.get_api_key(preset["id"]) == "existing-key"
+    assert reloaded.active_preset == preset
+    assert store.path.read_bytes() == previous_secrets
+    assert json.loads(reloaded.path.read_text(encoding="utf-8")) == previous
+
+
+def test_v1_model_upgrade_does_not_rewrite_a_profile_with_broken_secret_binding(tmp_path: Path) -> None:
+    store, settings = make_services(tmp_path)
+    settings.upsert_preset("Primary", "openrouter", "unchanged-key", make_active=True)
+    old = settings.as_dict()
+    del old["last_model_key"]
+    old["last_model_index"] = 2
+    old["api_presets"][0]["provider"] = "aihubmix"
+    before = json.dumps(old).encode("utf-8")
+    settings.path.write_bytes(before)
+    before_secrets = store.path.read_bytes()
+
+    with pytest.raises(SettingsSecretBindingError):
+        SettingsService(tmp_path, secret_store=store, auto_migrate=False)
+    assert settings.path.read_bytes() == before
+    assert store.path.read_bytes() == before_secrets
+
+
+def test_model_key_roundtrips_and_unknown_preference_falls_back(tmp_path: Path) -> None:
+    _, settings = make_services(tmp_path)
+    settings.last_model_key = "gemini-nano-banana-2.1"
+    settings.reload()
+    assert settings.last_model_key == "gemini-nano-banana-2.1"
+    assert "last_model_index" not in settings.as_dict()
+    settings.last_model_key = "gemini-2.5-flash-image"
+    settings.reload()
+    assert settings.last_model_key == DEFAULT_MODEL_KEY
+
+
 def test_settings_defaults_validation_and_today_rollover(tmp_path: Path) -> None:
     _, settings = make_services(tmp_path)
-    assert settings.last_model_index == DEFAULT_MODEL_INDEX
+    assert settings.last_model_key == "gemini-3.1-flash-image"
     assert settings.last_size_index == 0
     assert settings.last_ratio == "1:1"
     assert settings.last_output_format == "png"
@@ -211,42 +272,6 @@ def test_grouped_settings_update_is_atomic_on_validation_failure(tmp_path: Path)
 
     assert settings.path.read_bytes() == before
     assert settings.save_dir != str(tmp_path / "images")
-
-
-@pytest.mark.parametrize(
-    ("model_index", "model_id"),
-    [
-        (0, "google/gemini-3.1-flash-image"),
-        (1, "google/gemini-2.5-flash-image"),
-        (2, "google/gemini-3-pro-image"),
-    ],
-)
-def test_existing_settings_keep_model_selection_when_optional_preferences_are_filled(
-    tmp_path: Path, model_index: int, model_id: str
-) -> None:
-    _, settings = make_services(tmp_path)
-    document = settings.as_dict()
-    document["last_model_index"] = model_index
-    for optional_preference in (
-        "last_output_format", "last_output_dpi", "last_annotation_color"
-    ):
-        document.pop(optional_preference)
-    settings.path.write_text(json.dumps(document), encoding="utf-8")
-
-    _, reopened = make_services(tmp_path)
-    assert reopened.last_model_index == model_index
-    assert MODELS[reopened.last_model_index].model_id == model_id
-    assert reopened.last_output_format == "png"
-
-
-def test_nano_banana_21_selection_round_trips_through_settings(tmp_path: Path) -> None:
-    _, settings = make_services(tmp_path)
-    settings.last_model_index = 0
-    settings.last_model_index = DEFAULT_MODEL_INDEX
-
-    _, reopened = make_services(tmp_path)
-    assert MODELS[reopened.last_model_index].model_id == "google/gemini-nano-banana-2.1"
-    assert json.loads(reopened.path.read_text(encoding="utf-8"))["last_model_index"] == 3
 
 
 def test_legacy_password_verifies_then_upgrades_to_600k(tmp_path: Path) -> None:

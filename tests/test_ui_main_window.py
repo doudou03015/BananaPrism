@@ -10,10 +10,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
 from PIL import Image as PILImage
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QObject, QPoint, Signal
-from PySide6.QtGui import QColor, QCloseEvent, QImage, QImageReader
+from PySide6.QtGui import QColor, QCloseEvent, QDesktopServices, QImage, QImageReader
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QScrollArea
 
-from banana_prism.constants import DEFAULT_MODEL_INDEX, MODELS
+from banana_prism.constants import DEFAULT_MODEL_KEY, MODELS
+from banana_prism.i18n import tr
 from banana_prism import __version__
 from banana_prism.models import (
     ApiPreset,
@@ -23,7 +24,6 @@ from banana_prism.models import (
 )
 from banana_prism.services.file_service import FileService
 from banana_prism.services.log_service import REDACTION, register_process_secret
-from banana_prism.services.settings_service import default_settings_document
 from banana_prism.ui.main_window import MainWindow
 
 
@@ -56,7 +56,7 @@ class FakeSettings:
     def __init__(self) -> None:
         self.values = {
             "active_preset_id": "p1",
-            "last_model_index": 0,
+            "last_model_key": DEFAULT_MODEL_KEY,
             "last_size_index": 0,
             "last_ratio": "1:1",
             "last_output_format": "png",
@@ -203,69 +203,14 @@ def _process(app: QApplication) -> None:
         app.processEvents()
 
 
-@pytest.mark.parametrize(
-    ("model_index", "model_id"),
-    [
-        (0, "google/gemini-3.1-flash-image"),
-        (1, "google/gemini-2.5-flash-image"),
-        (2, "google/gemini-3-pro-image"),
-        (3, "google/gemini-nano-banana-2.1"),
-    ],
-)
-def test_model_selection_restores_persisted_index(
-    app: QApplication, model_index: int, model_id: str
-) -> None:
-    settings = FakeSettings()
-    settings.values["last_model_index"] = model_index
-    window = MainWindow(settings, FakeImageService())
-
-    assert window._model_combo.currentIndex() == model_index
-    assert window._model_combo.currentData() == model_id
-    assert window._current_model().model_id == model_id
-    window.close()
-
-
-def test_new_install_selects_nano_banana_21(app: QApplication) -> None:
-    settings = FakeSettings()
-    settings.values.update(default_settings_document())
-    window = MainWindow(settings, FakeImageService())
-
-    assert window._model_combo.currentData() == "google/gemini-nano-banana-2.1"
-    assert "Nano Banana 2.1" in window._model_combo.currentText()
-    assert [window._size_combo.itemText(i) for i in range(window._size_combo.count())] == [
-        "1K", "2K", "4K"
-    ]
-    window.close()
-
-
+@pytest.mark.parametrize("model_key", [model.key for model in MODELS])
 @pytest.mark.parametrize(("preset_id", "provider"), [("p1", "openrouter"), ("p2", "aihubmix")])
-@pytest.mark.parametrize("size", ["1K", "2K", "4K"])
-def test_nano_banana_21_selection_persists_and_dispatches_to_both_providers(
-    app: QApplication, preset_id: str, provider: str, size: str
-) -> None:
-    window, settings, service = _window()
-    window._preset_combo.setCurrentIndex(window._preset_combo.findData(preset_id))
-    window._model_combo.setCurrentIndex(DEFAULT_MODEL_INDEX)
-    window._size_combo.setCurrentText(size)
-    window._prompt_edit.setPlainText("a glass banana in a prism")
-
-    assert settings.values["last_model_index"] == DEFAULT_MODEL_INDEX
-    assert window.begin_generation()
-    request = window._current_job.request
-    kind, kwargs = service.calls[-1]
-    assert kind == "generation"
-    assert kwargs["model_id"] == request.model_id == "google/gemini-nano-banana-2.1"
-    assert request.model_short_name == "NanoBanana2.1"
-    assert kwargs["provider"] == request.provider == provider
-    assert kwargs["image_size"] == request.size == size
-    service.cancel()
-    window.close()
-
-
 def test_visible_shared_parameters_are_dispatched_exactly_without_generation_preflight(
-    app: QApplication,
+    app: QApplication, model_key: str, preset_id: str, provider: str,
 ) -> None:
     window, _settings, service = _window()
+    window._preset_combo.setCurrentIndex(window._preset_combo.findData(preset_id))
+    window._model_combo.setCurrentIndex(window._model_combo.findData(model_key))
     window._size_combo.setCurrentText("2K")
     ratio = next(button for button in window._ratio_group.buttons() if button.text() == "4:3")
     ratio.click()
@@ -276,7 +221,14 @@ def test_visible_shared_parameters_are_dispatched_exactly_without_generation_pre
     assert kind == "generation"
     assert kwargs["image_size"] == request.size == "2K"
     assert kwargs["aspect_ratio"] == request.ratio == "4:3"
-    assert kwargs["provider"] == request.provider == "openrouter"
+    assert kwargs["provider"] == request.provider == provider
+    expected_wire_id = f"google/{model_key}" if provider == "openrouter" else model_key
+    assert kwargs["model_id"] == request.model_id == expected_wire_id
+    assert kwargs.get("api_url") is None
+    media_notice = tr("main.job.aihubmix_images_api")
+    assert (media_notice in window._log_panel.text()) == (
+        provider == "aihubmix" and model_key != DEFAULT_MODEL_KEY
+    )
     assert not window._size_combo.isHidden()
     assert all(not button.isHidden() for button in window._ratio_group.buttons())
     service.cancel()
@@ -364,26 +316,94 @@ def test_default_sidebar_controls_fit_inside_horizontal_viewport(app: QApplicati
     window.close()
 
 
-def test_legacy_25_model_exposes_only_supported_1k_size(app: QApplication) -> None:
-    window, _settings, _service = _window()
-    legacy_index = next(
-        index
-        for index, model in enumerate(MODELS)
-        if model.model_id == "google/gemini-2.5-flash-image"
-    )
+def test_model_selection_labels_and_release_dates_follow_current_preset(app: QApplication) -> None:
+    window, settings, _service = _window()
+    combo = window._model_combo
+    dates = window._model_release_label
+    keys = [model.key for model in MODELS]
+    names = ["Gemini Nano Banana 3", "Gemini Nano Banana 2.1", "Gemini 3.1 Flash Image"]
+    assert [combo.itemData(i) for i in range(combo.count())] == keys
+    assert combo.currentData() == DEFAULT_MODEL_KEY
     window._size_combo.setCurrentText("4K")
-    window._model_combo.setCurrentIndex(legacy_index)
 
-    assert [window._size_combo.itemText(i) for i in range(window._size_combo.count())] == ["1K"]
-    assert window._size_combo.currentText() == "1K"
+    for i, model in enumerate(MODELS):
+        window._preset_combo.setCurrentIndex(window._preset_combo.findData("p1"))
+        combo.setCurrentIndex(i)
+        assert [combo.itemText(j) for j in range(combo.count())] == [f"google/{key}" for key in keys]
+        assert dates.text() == tr(
+            "main.model.release_dates", google_date=model.google_release_date,
+            provider="OpenRouter", platform_date=model.openrouter_release_date,
+        )
+        window._preset_combo.setCurrentIndex(window._preset_combo.findData("p2"))
+        assert [combo.itemText(j) for j in range(combo.count())] == names
+        assert combo.currentData() == settings.values["last_model_key"] == model.key
+        assert dates.text() == tr(
+            "main.model.release_dates", google_date=model.google_release_date,
+            provider="AiHubMix", platform_date=model.aihubmix_release_date,
+        )
+        assert [window._size_combo.itemText(j) for j in range(window._size_combo.count())] == ["1K", "2K", "4K"]
+        assert window._size_combo.currentText() == "4K"
+
+    window._model_combo.setCurrentIndex(1)
+    restored = MainWindow(settings, FakeImageService())
+    assert restored._model_combo.currentData() == keys[1]
+    assert restored._model_combo.currentText() == names[1]
+    assert restored._model_release_label.text() == dates.text()
 
 
-@pytest.mark.parametrize("model_index", [0, DEFAULT_MODEL_INDEX])
+def test_media_permission_hint_is_scoped_and_only_opens_settings_on_click(
+    app: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    opened = []
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: opened.append(url.toString()))
+    window, settings, service = _window()
+    hint = window._aihubmix_access_hint
+    url = "https://console.aihubmix.com/async-tasks"
+    assert "同步" in hint.text() and "异步任务" in hint.text()
+    assert f'href="{url}"' in hint.text()
+    for preset_id in ("p2", "p1", "p2"):
+        window._preset_combo.setCurrentIndex(window._preset_combo.findData(preset_id))
+        for model in MODELS:
+            window._model_combo.setCurrentIndex(window._model_combo.findData(model.key))
+            assert (not hint.isHidden()) == (preset_id == "p2" and model.aihubmix_media)
+    assert opened == []
+    window._model_combo.setCurrentIndex(window._model_combo.findData("gemini-nano-banana-3"))
+    hint.linkActivated.emit(url)
+    assert opened == [url]
+    settings.presets = ()
+    window._refresh_presets()
+    assert hint.isHidden()
+    assert not service.calls
+    window.close()
+
+
+def test_no_preset_displays_neutral_names_and_only_google_date(
+    app: QApplication, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    window, settings, service = _window()
+    settings.presets = ()
+    window._refresh_presets()
+    for index, model in enumerate(MODELS):
+        window._model_combo.setCurrentIndex(index)
+        assert window._model_combo.currentText() == tr(model.label_key)
+        assert window._model_release_label.text() == tr(
+            "main.model.google_release_date", google_date=model.google_release_date,
+        )
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: QMessageBox.StandardButton.Ok)
+    window._prompt_edit.setPlainText("no credential")
+    assert not window.begin_generation()
+    assert not service.calls
+
+
+@pytest.mark.parametrize(("preset_id", "expected_id"), [
+    ("p1", "google/gemini-nano-banana-2.1"), ("p2", "gemini-nano-banana-2.1"),
+])
 def test_edit_mandatory_preflight_sends_same_request_and_png_guide(
-    app: QApplication, monkeypatch: pytest.MonkeyPatch, model_index: int
+    app: QApplication, monkeypatch: pytest.MonkeyPatch, preset_id: str, expected_id: str,
 ) -> None:
     window, _settings, service = _window()
-    window._model_combo.setCurrentIndex(model_index)
+    window._preset_combo.setCurrentIndex(window._preset_combo.findData(preset_id))
+    window._model_combo.setCurrentIndex(window._model_combo.findData("gemini-nano-banana-2.1"))
     source = png_bytes(96, 72)
     window._work_bytes = source
     window._work_fmt = "png"
@@ -405,13 +425,13 @@ def test_edit_mandatory_preflight_sends_same_request_and_png_guide(
 
     def accept(dialog) -> int:
         captured.append(dialog.request)
+        assert dialog.summary[tr("preflight.field.model")].endswith(f" · {expected_id}")
         return QDialog.DialogCode.Accepted
 
     monkeypatch.setattr("banana_prism.ui.main_window.PreflightDialog.exec", accept)
     assert window.begin_edit()
     kind, kwargs = service.calls[-1]
     assert kind == "edit"
-    assert kwargs["model_id"] == captured[0].model_id == MODELS[model_index].model_id
     assert kwargs["annotated_image"].startswith(b"\x89PNG\r\n\x1a\n")
     assert kwargs["selection_mask"].startswith(b"\x89PNG\r\n\x1a\n")
     mask = QImage.fromData(kwargs["selection_mask"])
@@ -419,6 +439,8 @@ def test_edit_mandatory_preflight_sends_same_request_and_png_guide(
     assert mask.pixelColor(mask.width() // 2, mask.height() // 2).red() == 255
     assert mask.pixelColor(0, 0).red() == 0
     assert kwargs["annotation_color"] == "green"
+    assert kwargs["model_id"] == captured[0].model_id == expected_id
+    assert kwargs.get("api_url") is None
     assert kwargs["image_size"] == "4K"
     assert kwargs["aspect_ratio"] == "3:2"
     assert captured[0] is window._current_job.request
@@ -451,9 +473,11 @@ def test_queue_freezes_preset_id_but_pairs_current_provider_with_latest_key(
     app: QApplication,
 ) -> None:
     window, settings, service = _window()
+    window._model_combo.setCurrentIndex(window._model_combo.findData("gemini-nano-banana-2.1"))
     window._prompt_edit.setPlainText("queued with a stable preset id")
     window._on_add_queue()
     frozen = window._queue[0]
+    window._model_combo.setCurrentIndex(window._model_combo.findData(DEFAULT_MODEL_KEY))
 
     settings.presets = (
         ApiPreset("p1", "Preset One Updated", "aihubmix", "api:p1"),
@@ -467,7 +491,23 @@ def test_queue_freezes_preset_id_but_pairs_current_provider_with_latest_key(
     assert frozen.preset_id == "p1"
     assert kwargs["provider"] == "aihubmix"
     assert kwargs["api_key"] == "latest-aihubmix-key"
+    assert kwargs["model_id"] == frozen.model_key == "gemini-nano-banana-2.1"
+    assert window._current_job.request.model_id == kwargs["model_id"]
+    assert kwargs.get("api_url") is None
     service.cancel()
+
+
+def test_queue_rejects_retired_model_without_sending_a_substitute(app: QApplication) -> None:
+    window, _settings, service = _window()
+    window._prompt_edit.setPlainText("queued before a model retired")
+    window._on_add_queue()
+    task = window._queue[0]
+    task.model_key = "retired-model"
+    window._on_start_queue()
+    _process(app)
+    assert not service.calls
+    assert task.status == QueueStatus.FAILED
+    assert task.error_message == tr("main.queue.model_unavailable")
 
 
 def test_queue_freezes_output_encoding_choices(app: QApplication) -> None:
@@ -490,30 +530,6 @@ def test_queue_freezes_output_encoding_choices(app: QApplication) -> None:
     assert frozen.output_format == request.requested_output_format == "jpeg"
     assert frozen.output_dpi == request.requested_dpi == 96.0
     service.cancel()
-
-
-def test_queue_keeps_nano_banana_21_model_and_size_after_selection_changes(
-    app: QApplication,
-) -> None:
-    window, _settings, service = _window()
-    window._model_combo.setCurrentIndex(DEFAULT_MODEL_INDEX)
-    window._size_combo.setCurrentText("4K")
-    window._prompt_edit.setPlainText("queued with Nano Banana 2.1 at 4K")
-    window._on_add_queue()
-
-    frozen = window._queue[0]
-    window._model_combo.setCurrentIndex(1)
-    assert window._size_combo.currentText() == "1K"
-    window._on_start_queue()
-
-    request = window._current_job.request
-    kind, kwargs = service.calls[-1]
-    assert kind == "generation"
-    assert frozen.model_index == DEFAULT_MODEL_INDEX
-    assert kwargs["model_id"] == request.model_id == "google/gemini-nano-banana-2.1"
-    assert kwargs["image_size"] == request.size == "4K"
-    service.cancel()
-    window.close()
 
 
 def test_ten_queue_items_run_strictly_once_and_serially(app: QApplication) -> None:

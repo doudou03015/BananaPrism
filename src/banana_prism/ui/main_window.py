@@ -64,15 +64,20 @@ from PySide6.QtWidgets import (
 )
 
 from banana_prism.constants import (
+    AIHUBMIX_TASK_SETTINGS_URL,
     ANNOTATION_COLORS,
     API_PROVIDERS,
-    DEFAULT_BRUSH_RADIUS,
     DEFAULT_ANNOTATION_COLOR,
+    DEFAULT_BRUSH_RADIUS,
+    DEFAULT_MODEL_KEY,
     DEFAULT_RATIO,
     MODELS,
+    MODEL_BY_KEY,
     RATIOS,
     SIZE_DIMENSIONS,
     SIZES,
+    ModelSpec,
+    resolve_wire_model,
 )
 from banana_prism import __version__
 from banana_prism.i18n import tr, user_error_text
@@ -101,20 +106,11 @@ _OUTPUT_FORMATS = (("PNG", "png"), ("JPEG", "jpeg"))
 _OUTPUT_DPIS = (72, 96, 150, 300)
 
 
-@dataclass(frozen=True, slots=True)
-class _PresetSnapshot:
-    preset_id: str
-    name: str
-    provider: str
-    credential_ref: str
-    api_url: str
-
-
 @dataclass(slots=True)
 class _JobContext:
     kind: Literal["generation", "edit"]
     request: GenerationRequest | EditRequest
-    preset: _PresetSnapshot
+    preset: ApiPreset
     queue_task: QueuedTask | None = None
     job_id: str | None = None
     cancel_requested: bool = False
@@ -163,7 +159,7 @@ class MainWindow(QMainWindow):
         self._work_saved_path: str | None = None
         self._current_job: _JobContext | None = None
         self._queue: list[QueuedTask] = []
-        self._queue_presets: dict[int, _PresetSnapshot] = {}
+        self._queue_presets: dict[int, ApiPreset] = {}
         self._queue_running = False
         self._queue_running_idx = -1
         self._queue_consecutive_failures = 0
@@ -355,7 +351,7 @@ class MainWindow(QMainWindow):
             QSizePolicy.Policy.Fixed,
         )
         for model in MODELS:
-            self._model_combo.addItem(tr(model.label_key), model.model_id)
+            self._model_combo.addItem(tr(model.label_key), model.key)
         self._model_combo.currentIndexChanged.connect(self._on_model_changed)
         self._size_combo = WheelSafeComboBox()
         self._size_combo.setObjectName("sizeCombo")
@@ -365,6 +361,24 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._preset_combo)
         layout.addWidget(QLabel(tr("main.field.model")))
         layout.addWidget(self._model_combo)
+        self._model_release_label = QLabel()
+        self._model_release_label.setObjectName("modelReleaseDates")
+        self._model_release_label.setProperty("hint", True)
+        self._model_release_label.setWordWrap(True)
+        layout.addWidget(self._model_release_label)
+        self._aihubmix_access_hint = QLabel(
+            tr("main.model.aihubmix_media_access", settings_url=AIHUBMIX_TASK_SETTINGS_URL)
+        )
+        self._aihubmix_access_hint.setObjectName("aihubmixMediaAccessHint")
+        self._aihubmix_access_hint.setProperty("hint", True)
+        self._aihubmix_access_hint.setWordWrap(True)
+        self._aihubmix_access_hint.setTextFormat(Qt.TextFormat.RichText)
+        self._aihubmix_access_hint.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self._aihubmix_access_hint.linkActivated.connect(
+            lambda _: QDesktopServices.openUrl(QUrl(AIHUBMIX_TASK_SETTINGS_URL))
+        )
+        self._aihubmix_access_hint.hide()
+        layout.addWidget(self._aihubmix_access_hint)
         layout.addWidget(QLabel(tr("main.field.output_size")))
         layout.addWidget(self._size_combo)
         layout.addWidget(QLabel(tr("main.field.output_ratio")))
@@ -660,7 +674,7 @@ class MainWindow(QMainWindow):
         return all(self._write_setting(key, value) for key, value in values.items())
 
     def _load_preferences(self) -> None:
-        model_index = int(self._setting("last_model_index", 0) or 0)
+        model_key = self._setting("last_model_key", DEFAULT_MODEL_KEY)
         size_index = int(self._setting("last_size_index", 0) or 0)
         ratio = str(self._setting("last_ratio", DEFAULT_RATIO) or DEFAULT_RATIO)
         output_format = str(
@@ -703,8 +717,9 @@ class MainWindow(QMainWindow):
         self._update_annotation_guide()
         self._model_combo.blockSignals(True)
         try:
+            index = self._model_combo.findData(model_key)
             self._model_combo.setCurrentIndex(
-                max(0, min(len(MODELS) - 1, model_index))
+                index if index >= 0 else self._model_combo.findData(DEFAULT_MODEL_KEY)
             )
         finally:
             self._model_combo.blockSignals(False)
@@ -720,7 +735,7 @@ class MainWindow(QMainWindow):
         current_size = self._size_combo.currentText()
         size_index = SIZES.index(current_size) if current_size in SIZES else 0
         values: dict[str, Any] = {
-            "last_model_index": self._model_combo.currentIndex(),
+            "last_model_key": self._current_model().key,
             "last_size_index": size_index,
             "last_ratio": self._selected_ratio(),
             "last_output_format": self._selected_output_format(),
@@ -791,6 +806,7 @@ class MainWindow(QMainWindow):
         )
 
     def _on_model_changed(self, *_args: Any) -> None:
+        self._refresh_model_information()
         self._refresh_supported_sizes(self._size_combo.currentText())
         self._persist_parameter_choices()
         self._update_estimated_pixel_dimensions()
@@ -851,32 +867,51 @@ class MainWindow(QMainWindow):
         index = self._preset_combo.findData(wanted)
         if index >= 0:
             self._preset_combo.setCurrentIndex(index)
-        self._preset_combo.blockSignals(False)
         if not presets:
             self._preset_combo.addItem(tr("main.preset.add_first"), "")
+        self._preset_combo.blockSignals(False)
+        self._refresh_model_information()
 
     def _on_preset_changed(self, *_args: Any) -> None:
         preset_id = str(self._preset_combo.currentData() or "")
         if preset_id:
             self._write_setting("active_preset_id", preset_id)
+        self._refresh_model_information()
 
-    def _active_preset(self) -> _PresetSnapshot | None:
+    def _refresh_model_information(self) -> None:
+        preset = self._active_preset()
+        provider = preset.provider if preset else None
+        # Only labels are provider-specific. Do not rebuild the list or change
+        # the selected product when the user switches or edits a preset.
+        for index in range(self._model_combo.count()):
+            model = MODEL_BY_KEY[self._model_combo.itemData(index)]
+            label = model.wire_id(provider) if provider == "openrouter" else tr(model.label_key)
+            self._model_combo.setItemText(index, label)
+
+        model = self._current_model()
+        if provider is None:
+            dates = tr("main.model.google_release_date", google_date=model.google_release_date)
+        else:
+            dates = tr(
+                "main.model.release_dates",
+                google_date=model.google_release_date,
+                provider=API_PROVIDERS[provider].label,
+                platform_date=model.platform_release_date(provider),
+            )
+        self._model_release_label.setText(dates)
+        self._aihubmix_access_hint.setVisible(provider == "aihubmix" and model.aihubmix_media)
+
+    def _active_preset(self) -> ApiPreset | None:
         preset_id = str(self._preset_combo.currentData() or "")
         return self._preset_snapshot(preset_id)
 
-    def _preset_snapshot(self, preset_id: str) -> _PresetSnapshot | None:
-        preset = next((item for item in self._available_presets() if item.preset_id == preset_id), None)
-        if preset is None:
-            return None
-        provider = API_PROVIDERS.get(preset.provider)
-        if provider is None:
-            return None
-        return _PresetSnapshot(
-            preset_id=preset.preset_id,
-            name=preset.name,
-            provider=preset.provider,
-            credential_ref=preset.credential_ref,
-            api_url=provider.api_url,
+    def _preset_snapshot(self, preset_id: str) -> ApiPreset | None:
+        return next(
+            (
+                preset for preset in self._available_presets()
+                if preset.preset_id == preset_id and preset.provider in API_PROVIDERS
+            ),
+            None,
         )
 
     def _resolve_api_key(self, preset_id: str) -> str | None:
@@ -954,7 +989,7 @@ class MainWindow(QMainWindow):
             "prompt": request.prompt,
             "image_size": request.size,
             "aspect_ratio": request.ratio,
-            "api_url": context.preset.api_url,
+            "api_url": None,  # Select the built-in endpoint by provider/model in ApiClient.
         }
         return self._invoke_start("generation", request, kwargs)
 
@@ -972,7 +1007,7 @@ class MainWindow(QMainWindow):
             "annotation_color": request.annotation_color,
             "image_size": request.size,
             "aspect_ratio": request.ratio,
-            "api_url": context.preset.api_url,
+            "api_url": None,  # Select the built-in endpoint by provider/model in ApiClient.
         }
         return self._invoke_start("edit", request, kwargs)
 
@@ -1011,8 +1046,6 @@ class MainWindow(QMainWindow):
                 call_kwargs.update({name: value for name, value in callbacks.items() if name in parameters})
                 if "request" in parameters:
                     call_kwargs["request"] = request
-                if "api_url" in parameters and "api_url" not in call_kwargs:
-                    call_kwargs["api_url"] = concrete_kwargs["api_url"]
                 result = method(**call_kwargs)
             elif len(parameters) == 1:
                 result = method(request)
@@ -1030,14 +1063,14 @@ class MainWindow(QMainWindow):
         button = self._ratio_group.checkedButton()
         return button.text() if button is not None else DEFAULT_RATIO
 
-    def _current_model(self) -> Any:
-        return MODELS[max(0, self._model_combo.currentIndex())]
+    def _current_model(self) -> ModelSpec:
+        return MODEL_BY_KEY[self._model_combo.currentData()]
 
-    def _generation_request(self, prompt: str, preset: _PresetSnapshot) -> GenerationRequest:
+    def _generation_request(self, prompt: str, preset: ApiPreset) -> GenerationRequest:
         model = self._current_model()
         return GenerationRequest(
             prompt=prompt,
-            model_id=model.model_id,
+            model_id=model.wire_id(preset.provider),
             model_short_name=model.short_name,
             size=self._size_combo.currentText(),
             ratio=self._selected_ratio(),
@@ -1050,7 +1083,7 @@ class MainWindow(QMainWindow):
     def _confirm_request(
         self,
         request: GenerationRequest | EditRequest,
-        preset: _PresetSnapshot,
+        preset: ApiPreset,
         *,
         source: QImage | None = None,
         guide: bytes | None = None,
@@ -1148,7 +1181,7 @@ class MainWindow(QMainWindow):
             source_image_bytes=self._work_bytes,
             annotated_image_bytes=annotated,
             edit_prompt=prompt,
-            model_id=model.model_id,
+            model_id=model.wire_id(preset.provider),
             model_short_name=model.short_name,
             size=self._size_combo.currentText(),
             ratio=self._selected_ratio(),
@@ -1209,6 +1242,10 @@ class MainWindow(QMainWindow):
         )
         if context.preset.provider == "openrouter" and context.request.size == "4K":
             self._log("info", tr("main.job.openrouter_images_api"))
+        elif context.preset.provider == "aihubmix":
+            model = resolve_wire_model(context.preset.provider, context.request.model_id)
+            if model and model.aihubmix_media:
+                self._log("info", tr("main.job.aihubmix_images_api"))
         accepted, job_id, reason = (
             self._dispatch_generation(context, api_key)
             if context.kind == "generation"
@@ -1611,7 +1648,7 @@ class MainWindow(QMainWindow):
         task = QueuedTask(
             prompt=prompt,
             preset_id=preset.preset_id,
-            model_index=self._model_combo.currentIndex(),
+            model_key=self._current_model().key,
             size_index=SIZES.index(self._size_combo.currentText()),
             ratio=self._selected_ratio(),
             output_format=self._selected_output_format(),
@@ -1659,9 +1696,11 @@ class MainWindow(QMainWindow):
                 tr("main.queue.snapshot_missing"),
             )
             return
-        model_index = max(0, min(len(MODELS) - 1, task.model_index))
+        model = MODEL_BY_KEY.get(task.model_key)
+        if model is None:
+            self._queue_terminal(task, "failed", tr("main.queue.model_unavailable"))
+            return
         size_index = max(0, min(len(SIZES) - 1, task.size_index))
-        model = MODELS[model_index]
         if SIZES[size_index] not in model.supported_sizes:
             self._queue_terminal(
                 task,
@@ -1671,7 +1710,7 @@ class MainWindow(QMainWindow):
             return
         request = GenerationRequest(
             prompt=task.prompt,
-            model_id=model.model_id,
+            model_id=model.wire_id(preset.provider),
             model_short_name=model.short_name,
             size=SIZES[size_index],
             ratio=task.ratio,

@@ -11,7 +11,7 @@ import pytest
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QRect
 from PySide6.QtGui import QColor, QImage, QPainter
 
-from banana_prism.constants import API_PROVIDERS, NANO_BANANA_21_MODEL_ID
+from banana_prism.constants import AIHUBMIX_IMAGES_URL, API_PROVIDERS
 from banana_prism.services.api_client import (
     ApiClient,
     ApiClientError,
@@ -21,10 +21,7 @@ from banana_prism.services.api_client import (
 
 
 MODEL_ID = "google/gemini-nano-banana-2.1"
-NATIVE_URL = (
-    "https://aihubmix.com/gemini/v1beta/models/"
-    "gemini-nano-banana-2.1:generateContent"
-)
+
 
 
 def _png(image: QImage) -> bytes:
@@ -63,39 +60,35 @@ def _native_document(parts: list[dict]) -> dict:
 def test_nano_banana_21_generation_protocol(
     provider: str, image_size: str, use_ui_endpoint: bool
 ) -> None:
-    assert NANO_BANANA_21_MODEL_ID == MODEL_ID
     endpoint = {"api_url": API_PROVIDERS[provider].api_url} if use_ui_endpoint else {}
     request = ApiClient.build_generation_request(
         provider=provider,
         api_key="offline-test-key",
-        model_id=MODEL_ID,
+        model_id=MODEL_ID if provider == "openrouter" else MODEL_ID.removeprefix("google/"),
         prompt="a banana prism",
         image_size=image_size,
         aspect_ratio="3:4",
         **endpoint,
     )
-    if provider == "openrouter":
-        assert request.url == "https://openrouter.ai/api/v1/images"
-        assert request.headers["Authorization"] == "Bearer offline-test-key"
+    assert request.headers["Authorization"] == "Bearer offline-test-key"
+    if provider == "openrouter" and image_size != "4K":
+        assert request.url == "https://openrouter.ai/api/v1/chat/completions"
         assert request.payload == {
             "model": MODEL_ID,
+            "modalities": ["image", "text"],
+            "messages": [{"role": "user", "content": "a banana prism"}],
+            "image_config": {"image_size": image_size, "aspect_ratio": "3:4"},
+        }
+    else:
+        media = provider == "aihubmix"
+        assert request.url == (AIHUBMIX_IMAGES_URL if media else "https://openrouter.ai/api/v1/images")
+        assert request.aihubmix_media is media
+        assert request.payload == {
+            "model": MODEL_ID.removeprefix("google/") if media else MODEL_ID,
             "prompt": "a banana prism",
             "resolution": image_size,
             "aspect_ratio": "3:4",
             "n": 1,
-        }
-    else:
-        assert request.url == NATIVE_URL
-        assert request.headers == {
-            "Content-Type": "application/json",
-            "x-goog-api-key": "offline-test-key",
-        }
-        assert request.payload == {
-            "contents": [{"role": "user", "parts": [{"text": "a banana prism"}]}],
-            "generationConfig": {
-                "responseModalities": ["IMAGE", "TEXT"],
-                "imageConfig": {"aspectRatio": "3:4", "imageSize": image_size},
-            },
         }
 
 
@@ -114,7 +107,7 @@ def test_nano_banana_21_edit_keeps_original_then_colored_guide(
     request = ApiClient.build_edit_request(
         provider=provider,
         api_key="offline-test-key",
-        model_id=MODEL_ID,
+        model_id=MODEL_ID if provider == "openrouter" else MODEL_ID.removeprefix("google/"),
         edit_prompt="replace only the marked area",
         original_image=original,
         annotated_image=annotation,
@@ -124,34 +117,28 @@ def test_nano_banana_21_edit_keeps_original_then_colored_guide(
         aspect_ratio="4:3",
         api_url=API_PROVIDERS[provider].api_url,
     )
-    if provider == "openrouter":
-        assert request.url == "https://openrouter.ai/api/v1/images"
-        assert request.payload["model"] == MODEL_ID
+    assert request.headers["Authorization"] == "Bearer offline-test-key"
+    if provider == "openrouter" and image_size != "4K":
+        assert request.url == "https://openrouter.ai/api/v1/chat/completions"
+        assert request.payload["image_config"] == {"aspect_ratio": "4:3", "image_size": image_size}
+        content = request.payload["messages"][0]["content"]
+        uris = [part["image_url"]["url"] for part in content if part["type"] == "image_url"]
+        prompt = "".join(part["text"] for part in content if part["type"] == "text")
+    else:
+        media = provider == "aihubmix"
+        assert request.url == (AIHUBMIX_IMAGES_URL if media else "https://openrouter.ai/api/v1/images")
+        assert request.aihubmix_media is media
         assert request.payload["resolution"] == image_size
         assert request.payload["aspect_ratio"] == "4:3"
         assert request.payload["n"] == 1
-        references = request.payload["input_references"]
-        assert len(references) == 2
-        assert all(reference["type"] == "image_url" for reference in references)
-        uris = [reference["image_url"]["url"] for reference in references]
-        assert all(uri.startswith("data:image/jpeg;base64,") for uri in uris)
-        wire = [base64.b64decode(uri.split(",", 1)[1], validate=True) for uri in uris]
+        if media:
+            uris = request.payload["images"]
+        else:
+            uris = [reference["image_url"]["url"] for reference in request.payload["input_references"]]
         prompt = request.payload["prompt"]
-        assert "messages" not in request.payload
-    else:
-        assert request.url == NATIVE_URL
-        assert request.headers["x-goog-api-key"] == "offline-test-key"
-        assert request.payload["generationConfig"]["imageConfig"] == {
-            "aspectRatio": "4:3", "imageSize": image_size
-        }
-        parts = request.payload["contents"][0]["parts"]
-        assert [next(iter(part)) for part in parts] == [
-            "text", "inlineData", "text", "inlineData"
-        ]
-        inlines = [parts[1]["inlineData"], parts[3]["inlineData"]]
-        assert all(part["mimeType"] == "image/jpeg" for part in inlines)
-        wire = [base64.b64decode(part["data"], validate=True) for part in inlines]
-        prompt = parts[0]["text"] + parts[2]["text"]
+    assert request.payload["model"] == (MODEL_ID if provider == "openrouter" else MODEL_ID.removeprefix("google/"))
+    assert len(uris) == 2 and all(uri.startswith("data:image/jpeg;base64,") for uri in uris)
+    wire = [base64.b64decode(uri.split(",", 1)[1], validate=True) for uri in uris]
 
     assert "IMAGE 1 — ORIGINAL" in prompt
     assert "IMAGE 2 — ANNOTATION GUIDE" in prompt
@@ -179,7 +166,7 @@ def test_existing_model_routes_remain_compatible(provider: str, image_size: str)
     request = ApiClient.build_generation_request(
         provider=provider,
         api_key="offline-test-key",
-        model_id=model_id,
+        model_id=model_id if provider == "openrouter" else model_id.removeprefix("google/"),
         prompt="a legacy model image",
         image_size=image_size,
         aspect_ratio="1:1",
@@ -213,7 +200,7 @@ def test_nano_banana_21_custom_endpoints_preserve_credential_origin(
     request = ApiClient.build_generation_request(
         provider=provider,
         api_key="proxy-test-key",
-        model_id=MODEL_ID,
+        model_id=MODEL_ID if provider == "openrouter" else MODEL_ID.removeprefix("google/"),
         prompt="a proxy image",
         image_size=image_size,
         aspect_ratio="1:1",
@@ -221,12 +208,10 @@ def test_nano_banana_21_custom_endpoints_preserve_credential_origin(
     )
     assert urlsplit(request.url).netloc == urlsplit(endpoint).netloc
     if provider == "openrouter":
-        assert request.url == "https://gateway.example.test:8443/vendor/v1/images"
+        assert request.url == ("https://gateway.example.test:8443/vendor/v1/images" if image_size == "4K" else endpoint)
     else:
-        assert request.url == (
-            "https://gateway.example.test:8443/gemini/v1beta/models/"
-            "gemini-nano-banana-2.1:generateContent"
-        )
+        assert request.url == "https://gateway.example.test:8443/ai/v1/images/generations"
+    assert request.headers["Authorization"] == "Bearer proxy-test-key"
 
 
 @pytest.mark.parametrize(
@@ -248,7 +233,7 @@ def test_nano_banana_21_rejects_unsafe_or_ambiguous_openrouter_endpoints(
             api_key="proxy-test-key",
             model_id=MODEL_ID,
             prompt="a prism",
-            image_size="1K",
+            image_size="4K",
             aspect_ratio="1:1",
             api_url=endpoint,
         )
@@ -303,7 +288,7 @@ def test_images_endpoint_translation_uses_path_and_preserves_query(
         api_key="offline-test-key",
         model_id=MODEL_ID,
         prompt="a prism",
-        image_size="1K",
+        image_size="4K",
         aspect_ratio="1:1",
         api_url=endpoint,
     )

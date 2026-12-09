@@ -8,7 +8,9 @@ import pytest
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QApplication, QDialog, QLineEdit, QMessageBox
 
+from banana_prism.constants import AIHUBMIX_IMAGES_URL, API_PROVIDERS, OPENROUTER_IMAGES_URL
 from banana_prism.models import ApiPreset, EditRequest, GenerationRequest
+from banana_prism.ui.dialogs.api_preset_dialog import ApiPresetDialog
 from banana_prism.ui.dialogs.console_dialog import ConsoleDialog
 from banana_prism.ui.dialogs.preflight_dialog import PreflightDialog
 from banana_prism.ui.widgets.log_panel import LogPanel
@@ -18,6 +20,14 @@ from banana_prism.ui.widgets.text_result_panel import TextResultPanel
 @pytest.fixture(scope="module")
 def app() -> QApplication:
     return QApplication.instance() or QApplication([])
+
+
+def test_preset_lists_only_selected_providers_builtin_endpoints(app: QApplication) -> None:
+    dialog = ApiPresetDialog()
+    for provider, media_url in (("aihubmix", AIHUBMIX_IMAGES_URL), ("openrouter", OPENROUTER_IMAGES_URL)):
+        dialog.provider_combo.setCurrentIndex(dialog.provider_combo.findData(provider))
+        assert dialog.endpoint_label.text().splitlines() == [API_PROVIDERS[provider].api_url, media_url]
+    dialog.close()
 
 
 def test_preflight_keeps_exact_request_and_all_network_fields(app: QApplication) -> None:

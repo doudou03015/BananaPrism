@@ -92,7 +92,7 @@ class EditResult:
 class QueuedTask:
     prompt: str
     preset_id: str
-    model_index: int
+    model_key: str
     size_index: int
     ratio: str
     output_format: str = "png"

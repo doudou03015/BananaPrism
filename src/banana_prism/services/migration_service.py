@@ -23,7 +23,6 @@ from banana_prism.constants import (
     API_PROVIDERS,
     DEFAULT_RATIO,
     LEGACY_APP_ID,
-    MODELS,
     PROMPT_SAVE_LENGTH_DEFAULT,
     RATIOS,
     SECRET_SCHEMA_VERSION,
@@ -320,9 +319,10 @@ class MigrationService:
         presets, credentials = _legacy_presets(legacy)
         password_record = _legacy_password_record(legacy.get("console_password_hash"))
         settings = default_settings_document()
-        settings["last_model_index"] = _legacy_int(
-            legacy, "last_model_index", 0, minimum=0, maximum=len(MODELS) - 1
-        )
+        # Validate the old catalogue, not today's menu order. Index 0 was 3.1
+        # Flash; indices 1 and 2 have been retired. All retain the Flash default
+        # in the new document instead of selecting a model by the old position.
+        _legacy_int(legacy, "last_model_index", 0, minimum=0, maximum=2)
         settings["last_size_index"] = _legacy_int(
             legacy, "last_size_index", 0, minimum=0, maximum=len(SIZES) - 1
         )

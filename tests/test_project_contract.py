@@ -6,7 +6,11 @@ from pathlib import Path
 from PIL import Image
 
 from banana_prism import __version__
-from banana_prism.constants import DEFAULT_MODEL_INDEX, MODELS, RATIOS, SIZES, SIZE_DIMENSIONS
+from banana_prism.constants import (
+    DEFAULT_MODEL_KEY, MODEL_BY_KEY, MODELS, RATIOS, SIZES, SIZE_DIMENSIONS,
+    resolve_wire_model,
+)
+from banana_prism.i18n import tr
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,15 +30,27 @@ def test_frozen_spec_bundles_the_version_source():
     assert '"--smoke-test"' in verifier
 
 
-def test_builtin_models_preserve_persisted_indices_and_append_nano_banana_21():
-    assert [model.model_id for model in MODELS] == [
-        "google/gemini-3.1-flash-image",
-        "google/gemini-2.5-flash-image",
-        "google/gemini-3-pro-image",
-        "google/gemini-nano-banana-2.1",
+def test_only_requested_stable_models_and_platform_dates_are_offered():
+    assert [
+        (tr(model.label_key), model.key, model.google_release_date,
+         model.platform_release_date("aihubmix"), model.platform_release_date("openrouter"))
+        for model in MODELS
+    ] == [
+        ("Gemini Nano Banana 3", "gemini-nano-banana-3", "2026-12-08", "2026-12-09", "2026-12-08"),
+        ("Gemini Nano Banana 2.1", "gemini-nano-banana-2.1", "2026-10-06", "2026-10-07", "2026-10-06"),
+        ("Gemini 3.1 Flash Image", "gemini-3.1-flash-image", "2026-05-28", "2026-05-28", "2026-06-18"),
     ]
-    assert MODELS[DEFAULT_MODEL_INDEX].model_id == "google/gemini-nano-banana-2.1"
-    assert MODELS[DEFAULT_MODEL_INDEX].supported_sizes == SIZES
+    assert MODEL_BY_KEY[DEFAULT_MODEL_KEY].key == "gemini-3.1-flash-image"
+    for model in MODELS:
+        assert model.supported_sizes == SIZES
+        assert model.wire_id("openrouter") == f"google/{model.key}"
+        assert model.wire_id("aihubmix") == model.key
+        for provider in ("aihubmix", "openrouter"):
+            assert resolve_wire_model(provider, model.wire_id(provider)) is model
+        assert resolve_wire_model("aihubmix", model.wire_id("openrouter")) is None
+        assert resolve_wire_model("openrouter", model.wire_id("aihubmix")) is None
+    assert resolve_wire_model("aihubmix", "gemini-3.1-flash-image-preview") is None
+    assert resolve_wire_model("openrouter", "google/gemini-3-pro-image") is None
 
 
 def test_all_size_ratio_combinations_have_dimensions():

@@ -20,12 +20,37 @@ class ProviderSpec:
     key_url: str
 
 
+SIZES = ("1K", "2K", "4K")
+OPENROUTER_IMAGES_URL = "https://openrouter.ai/api/v1/images"
+AIHUBMIX_IMAGES_URL = "https://aihubmix.com/ai/v1/images/generations"
+AIHUBMIX_TASK_SETTINGS_URL = "https://console.aihubmix.com/async-tasks"
+
+
 @dataclass(frozen=True, slots=True)
 class ModelSpec:
+    # Preferences and queued tasks use this key, not a menu index or provider ID.
+    key: str
     label_key: str
-    model_id: str
     short_name: str
-    supported_sizes: tuple[str, ...] = ("1K", "2K", "4K")
+    google_release_date: str
+    aihubmix_release_date: str
+    openrouter_release_date: str
+    aihubmix_media: bool
+    supported_sizes: tuple[str, ...] = SIZES
+
+    def wire_id(self, provider: str) -> str:
+        if provider == "aihubmix":
+            return self.key
+        if provider == "openrouter":
+            return f"google/{self.key}"
+        raise ValueError(f"Unsupported model provider: {provider!r}")
+
+    def platform_release_date(self, provider: str) -> str:
+        if provider == "aihubmix":
+            return self.aihubmix_release_date
+        if provider == "openrouter":
+            return self.openrouter_release_date
+        raise ValueError(f"Unsupported model provider: {provider!r}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,36 +78,47 @@ API_PROVIDERS: dict[str, ProviderSpec] = {
     ),
 }
 
-NANO_BANANA_21_MODEL_ID = "google/gemini-nano-banana-2.1"
-
-# Settings and queued tasks store indices into this tuple. Keep existing entries
-# in place and append new models so upgrades preserve the selected model.
+# Stable (not preview) releases. The README links the three sources per model.
 MODELS: tuple[ModelSpec, ...] = (
     ModelSpec(
-        "model.gemini_31_flash",
-        "google/gemini-3.1-flash-image",
-        "NanoBanana2",
+        key="gemini-nano-banana-3",
+        label_key="model.nano_banana_3",
+        short_name="NanoBanana3",
+        google_release_date="2026-12-08",
+        aihubmix_release_date="2026-12-09",
+        openrouter_release_date="2026-12-08",
+        aihubmix_media=True,
     ),
     ModelSpec(
-        "model.gemini_25_flash",
-        "google/gemini-2.5-flash-image",
-        "NanoBanana",
-        ("1K",),
+        key="gemini-nano-banana-2.1",
+        label_key="model.nano_banana_21",
+        short_name="NanoBanana2.1",
+        google_release_date="2026-10-06",
+        aihubmix_release_date="2026-10-07",
+        openrouter_release_date="2026-10-06",
+        aihubmix_media=True,
     ),
     ModelSpec(
-        "model.gemini_3_pro",
-        "google/gemini-3-pro-image",
-        "NanoBananaPro",
-    ),
-    ModelSpec(
-        "model.gemini_nano_banana_21",
-        NANO_BANANA_21_MODEL_ID,
-        "NanoBanana2.1",
+        key="gemini-3.1-flash-image",
+        label_key="model.gemini_31_flash",
+        short_name="NanoBanana2",  # Preserve the filename stem for the retained model.
+        google_release_date="2026-05-28",
+        aihubmix_release_date="2026-05-28",
+        openrouter_release_date="2026-06-18",
+        aihubmix_media=False,
     ),
 )
-DEFAULT_MODEL_INDEX = 3
+MODEL_BY_KEY = {model.key: model for model in MODELS}
+DEFAULT_MODEL_KEY = "gemini-3.1-flash-image"
 
-SIZES = ("1K", "2K", "4K")
+
+def resolve_wire_model(provider: str, model_id: str) -> ModelSpec | None:
+    """Reject retired, preview and other providers' IDs rather than substituting a model."""
+    if provider not in API_PROVIDERS:
+        return None
+    return next((model for model in MODELS if model.wire_id(provider) == model_id), None)
+
+
 RATIOS = ("16:9", "1:1", "4:3", "3:2", "9:16", "3:4")
 DEFAULT_RATIO = "1:1"
 SIZE_DIMENSIONS: dict[str, dict[str, tuple[int, int]]] = {

@@ -107,7 +107,11 @@ def high_entropy_edit_inputs() -> EditInputs:
 def _wire_images(request: ApiRequest) -> list[tuple[str, bytes]]:
     payload = request.payload
     encoded: list[tuple[str, str]] = []
-    if request.provider.value == "openrouter":
+    if request.aihubmix_media:
+        for uri in payload["images"]:
+            header, value = uri.split(",", 1)
+            encoded.append((header.removeprefix("data:").removesuffix(";base64"), value))
+    elif request.provider.value == "openrouter":
         if "input_references" in payload:
             for reference in payload["input_references"]:
                 uri = reference["image_url"]["url"]
@@ -132,9 +136,9 @@ def _wire_images(request: ApiRequest) -> list[tuple[str, bytes]]:
 
 def _wire_prompt(request: ApiRequest) -> str:
     payload = request.payload
+    if "prompt" in payload:
+        return str(payload["prompt"])
     if request.provider.value == "openrouter":
-        if "input_references" in payload:
-            return str(payload["prompt"])
         return "\n".join(
             str(part["text"])
             for part in payload["messages"][0]["content"]
@@ -147,11 +151,12 @@ def _wire_prompt(request: ApiRequest) -> str:
     )
 
 
-def _build_edit(provider: str, image_size: str, inputs: EditInputs) -> ApiRequest:
+def _build_edit(provider: str, image_size: str, inputs: EditInputs, *, media: bool = False) -> ApiRequest:
+    model_id = "gemini-nano-banana-3" if media else "gemini-3.1-flash-image"
     return ApiClient.build_edit_request(
         provider=provider,
         api_key="synthetic-test-key",
-        model_id="google/gemini-3.1-flash-image",
+        model_id="google/" + model_id if provider == "openrouter" else model_id,
         edit_prompt="replace only the marked rectangle",
         original_image=inputs.original,
         annotated_image=inputs.guide,
@@ -213,10 +218,13 @@ def _pixel_delta(left: QImage, right: QImage, x: int, y: int) -> int:
     )
 
 
+@pytest.mark.parametrize("provider", ["openrouter", "aihubmix"])
 def test_large_guide_and_original_use_one_scale_transform(
-    high_entropy_edit_inputs: EditInputs,
+    high_entropy_edit_inputs: EditInputs, provider: str,
 ) -> None:
-    request = _build_edit("openrouter", "1K", high_entropy_edit_inputs)
+    request = _build_edit(provider, "1K", high_entropy_edit_inputs, media=provider == "aihubmix")
+    assert len(request.body) <= _MAX_EDIT_BODY_BYTES
+    assert len(_wire_images(request)) == 2
     images = [QImage.fromData(data) for _mime, data in _wire_images(request)]
     original, guide = images
     scale_x = guide.width() / high_entropy_edit_inputs.width

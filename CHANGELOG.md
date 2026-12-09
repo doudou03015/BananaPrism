@@ -2,6 +2,23 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.3.0] - 2026-12-09
+
+### Added
+
+- 新增 Gemini Nano Banana 3；AiHubMix 和 OpenRouter 的模型列表仅保留它、Gemini Nano Banana 2.1 和 Gemini 3.1 Flash Image。模型选择器显示 Google 正式发布日期及当前平台标注的日期。
+- AiHubMix 的 Nano Banana 3 和 2.1 使用图片接口同步生成和编辑；界面提供「异步任务」账户权限说明及官方设置入口。
+
+### Changed
+
+- OpenRouter 的三款模型均使用 Chat Completions 处理 1K/2K、Images API 处理 4K。AiHubMix 的 3.1 Flash Image 仍使用 Gemini 原生流式接口。
+- 模型偏好以稳定 ID 保存。升级保留 3.1 Flash Image 或 Nano Banana 2.1 的已有选择；已移除模型回到 3.1 Flash Image。预设、密钥与导出偏好不变。
+
+### Fixed
+
+- AiHubMix 返回 `403 async_not_enabled` 时解释如何启用账户权限并手动重试，不自动重发可能计费的请求。
+- 修正 PySide6 6.11 下读取网络响应头的方式，避免服务商返回图片下载链接时误报下载失败。
+
 ## [1.2.0] - 2026-10-07
 
 ### Added

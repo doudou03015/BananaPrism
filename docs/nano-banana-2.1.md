@@ -1,97 +1,28 @@
-# Nano Banana 2.1 接入与验收
+# Nano Banana 3 与 2.1：接入与验收
 
-核实日期：**2026-10-07**。
+适用于 BananaPrism 1.3.0。要查看旧版接口，请参阅 [v1.2.0 接入说明](https://github.com/doudou03015/BananaPrism/blob/v1.2.0/docs/nano-banana-2.1.md)。
 
-BananaPrism 的 Nano Banana 2.1 支持文生图和局部标注编辑，尺寸为 `1K`、`2K`、`4K`，默认 `1K`。本页区分已核实的公开协议与仍需用户 API Key 完成的实际生图验证。
+## 平台与请求
 
-## 模型与请求
+| 平台 | Nano Banana 3 / 2.1 请求 ID | 接口 |
+| --- | --- | --- |
+| OpenRouter | `google/gemini-nano-banana-3` / `google/gemini-nano-banana-2.1` | 1K/2K 用 Chat Completions；4K 用 Images API |
+| AiHubMix | `gemini-nano-banana-3` / `gemini-nano-banana-2.1` | `POST https://aihubmix.com/ai/v1/images/generations`，同步等待图片 |
 
-| 平台 | 实际发送的模型 ID | 新模型使用的接口 | 鉴权 |
-| --- | --- | --- | --- |
-| OpenRouter | `google/gemini-nano-banana-2.1` | `POST https://openrouter.ai/api/v1/images` | `Authorization: Bearer <API_KEY>` |
-| AIHubMix | `gemini-nano-banana-2.1` | `POST https://aihubmix.com/gemini/v1beta/models/gemini-nano-banana-2.1:generateContent` | `x-goog-api-key: <API_KEY>` |
+编辑始终按原图、彩色标注图的顺序发送两张等尺寸 JPEG；黑白选区蒙版不上传。两平台的尺寸与宽高比均使用用户选择的值，不自动降级或改用其他模型。OpenRouter 的 Chat Completions 可以随图返回文字；OpenRouter Images API 和 AiHubMix 图片接口只取图片。AiHubMix 的 3.1 Flash Image 仍使用 Gemini 原生流式接口；解析时忽略 `thought: true` 的草图和中间文字。
 
-两者均发送 `Content-Type: application/json`。应用内部保存带 `google/` 前缀的模型 ID，AIHubMix 适配器会移除该前缀。AIHubMix 使用官方文档中的稳定主机 `aihubmix.com`。
+## AiHubMix 账户权限
 
-OpenRouter 的最小文生图请求体：
+即使请求同步出图，Nano Banana 3 和 2.1 使用的图片接口也需要媒体任务权限。如果看到 `403 async_not_enabled`，使用 **API Key 所属账户**打开 [异步任务设置](https://console.aihubmix.com/async-tasks)，启用后回到应用手动重试一次。应用不会重发之前失败的请求，也不轮询未完成任务。已启用仍报错时，请核对当前预设和密钥所属账户，并联系 AiHubMix 支持；不要发送 API Key。
 
-```json
-{
-  "model": "google/gemini-nano-banana-2.1",
-  "prompt": "白色背景上的红色陶瓷杯，柔和的摄影棚光线",
-  "resolution": "1K",
-  "aspect_ratio": "1:1",
-  "n": 1
-}
-```
+## 实机验收
 
-2.1 的三个尺寸均使用 Images API；此接口不使用 Chat Completions 的 `modalities` 或 `image_config`。编辑时添加 `input_references`，按原图、彩色标注图的顺序发送两项：
+1. 选择已配置的预设、目标模型、`1K` 与 `1:1`。发送一次生成请求，确认输出图片可以打开，且与同名 JSON sidecar 一起保存；仅 HTTP 200 或仅文字不代表成功。
+2. 如需验证编辑，把图片导入局部编辑，标记一个局部并发送一次，确认输出可打开、修改落在预期区域。需要高分辨率时，再单独验证对应尺寸。
+3. 发送前确认平台费用。发生错误时记录平台、模型、尺寸与错误码，不要分享 API Key。
 
-```json
-{
-  "type": "image_url",
-  "image_url": { "url": "data:image/jpeg;base64,<图像数据>" }
-}
-```
+## 官方资料
 
-结果图片从 `data[].b64_json` 读取，并结合 `media_type` 校验实际格式；Images API 通常不提供模型文字说明。
-
-AIHubMix 的最小文生图请求体：
-
-```json
-{
-  "contents": [
-    { "role": "user", "parts": [{ "text": "白色背景上的红色陶瓷杯，柔和的摄影棚光线" }] }
-  ],
-  "generationConfig": {
-    "responseModalities": ["IMAGE", "TEXT"],
-    "imageConfig": { "aspectRatio": "1:1", "imageSize": "1K" }
-  }
-}
-```
-
-编辑时在同一个 user 消息的 `parts` 中放入说明、原图、标注说明和彩色标注图；图片采用 `inlineData: {"mimeType":"image/jpeg","data":"<Base64>"}`。结果从 `candidates[].content.parts[].inlineData` 读取，字段为 `mimeType` 和 `data`。尺寸中的 `K` 必须大写。
-
-OpenRouter 的模型 endpoint 目录确认支持以下 14 种比例：
-
-`1:1`、`1:4`、`1:8`、`2:3`、`3:2`、`3:4`、`4:1`、`4:3`、`4:5`、`5:4`、`8:1`、`9:16`、`16:9`、`21:9`。
-
-该目录还明确 `n` 只能为 `1`、最多 14 张参考图、无流式支持。Google 的模型说明确认 1K/2K/4K 和宽幅比例；2.1 不支持 512 尺寸。BananaPrism 本版界面沿用六种比例（`16:9`、`1:1`、`4:3`、`3:2`、`9:16`、`3:4`），局部编辑固定发送两张等尺寸网络副本，黑白选区蒙版留在本地。
-
-## 非流式响应与编辑上下文
-
-OpenRouter 2.1 的公开能力目录明确不支持流式；AIHubMix 2.1 使用非流式 `generateContent` 获取完整图片。AIHubMix 的 Gemini 图像指南记录过 Pro 预览版流式只返回推理、不返回图片的情况，因此这里不依赖流式传输图片；这不是对 2.1 流式能力的实测结论。
-
-Gemini 的 `thought: true` part 可能含中间思考图，不能作为最终生成图片。解析器会跳过这些 part，只展示最终文字和图片。
-
-当前每次编辑都是独立请求：发送原图和彩色标注图两个参考输入，不提交此前 assistant/model 消息，也不维护多轮会话。因此无需重放 `thoughtSignature`。若以后实现真正的多轮会话，需要保存并原样回传模型历史及签名，不能把当前展示时的过滤逻辑用作历史存储逻辑。
-
-## 验证范围
-
-- 已核实两平台公开模型 ID、官方请求/响应协议，以及 OpenRouter 2.1 endpoint 的实时能力目录。
-- AIHubMix 已公开该模型的 Chat Completions 入口，但查询时参数 schema 目录尚无 2.1。这里的原生适配依据 AIHubMix 的 Gemini 原生代理声明及 Google 协议；不把通用代理声明视为该模型已经实测成功。
-- 本次未使用用户 API Key 发起付费生成或编辑；自动化协议测试不等于真实服务验收。网络、账户权限、余额和上游供应商可用性仍需以下步骤确认。
-
-## 最短手工验收
-
-使用各平台有余额、获准调用该模型的 API Key。每个平台先只做一次 1K 生成和一次 1K 编辑，共四次付费请求。
-
-1. 打开应用，在“控制台”添加并保存 OpenRouter、AIHubMix 两组 API 预设；回到主界面选择 OpenRouter 预设和 Nano Banana 2.1。
-2. 选择 `1K`、`1:1`，输入“白色背景上的红色陶瓷杯，柔和的摄影棚光线”，发送一次生成请求。确认有可打开的图片和同名 JSON sidecar，记录实际模型、尺寸、日志和保存路径；仅 HTTP 200 或仅文字不算生图成功。
-3. 导入该图片作为工作图，进入“局部编辑”，框选杯身，输入“将选中杯身改为蓝色，保留背景和杯子造型”。在预检中确认两张输入顺序和 `1K` 参数，再发送一次。确认返回可打开的完整图片，杯身变化且无标注色残留；检查未选区域的保持情况。
-4. 切换 AIHubMix 预设，重复第 2、3 步。OpenRouter 结果没有文字说明是正常情况。
-
-如需验证高分辨率，再自行选择一次 `2K`/`4K` 请求，并检查真实输出像素；会另行产生费用。遇到失败先核对日志中的 HTTP 状态、模型 ID 和平台权限，不通过切换旧模型或降低尺寸来算作 2.1 验收通过。
-
-## 官方来源
-
-- [OpenRouter Nano Banana 2.1 模型页](https://openrouter.ai/google/gemini-nano-banana-2.1)
-- [OpenRouter 2.1 endpoint 能力目录](https://openrouter.ai/api/v1/images/models/google/gemini-nano-banana-2.1/endpoints)
-- [OpenRouter Images API：请求、参考图和响应格式](https://openrouter.ai/docs/guides/overview/multimodal/image-generation)
-- [AIHubMix 2.1 模型说明及公开接口](https://aihubmix.com/model/gemini-nano-banana-2.1/llms.txt)
-- [AIHubMix Gemini 原生 Generate Content](https://docs.aihubmix.com/cn/api-reference/google-vertex-ai-compatible/generate-content)
-- [AIHubMix Gemini 原生 SDK 与基础地址](https://docs.aihubmix.com/cn/api/Gemini-SDK)
-- [AIHubMix Gemini 图像配置与非流式说明](https://docs.aihubmix.com/cn/api/Gemini-Guides)
-- [Google Nano Banana 2.1 能力](https://ai.google.dev/gemini-api/docs/models/gemini-nano-banana-2.1)
-- [Google 图像生成：尺寸与比例](https://ai.google.dev/gemini-api/docs/image-generation)
-- [Google Generate Content 的 Part、thought 和 thoughtSignature](https://ai.google.dev/api/generate-content#Part)
+- [AiHubMix 图片生成接口](https://docs.aihubmix.com/cn/api/aihubmix-image-generation.md) · [媒体任务权限](https://docs.aihubmix.com/cn/api/async-tasks.md)
+- [OpenRouter Images API](https://openrouter.ai/docs/api/api-reference/images/generate-an-image)
+- [README 中的模型与发布日期](../README.md#模型与发布日期)

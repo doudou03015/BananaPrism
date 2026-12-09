@@ -209,6 +209,9 @@ def test_two_smoke_processes_enforce_the_same_profile_lock(
     environment = os.environ.copy()
     environment["BANANAPRISM_DATA_DIR"] = str(isolated_data_dir)
     environment["QT_QPA_PLATFORM"] = "offscreen"
+    # Match the subprocess decoding explicitly on Windows, regardless of the
+    # parent's UTF-8 mode and the console code page.
+    environment["PYTHONIOENCODING"] = "utf-8"
     source_root = Path(__file__).parents[1] / "src"
     inherited_pythonpath = environment.get("PYTHONPATH", "")
     environment["PYTHONPATH"] = str(source_root) + (
@@ -228,7 +231,7 @@ def test_two_smoke_processes_enforce_the_same_profile_lock(
         env=environment,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
+        encoding="utf-8",
         creationflags=creation_flags,
     )
     try:
@@ -243,7 +246,7 @@ def test_two_smoke_processes_enforce_the_same_profile_lock(
             cwd=Path(__file__).parents[1],
             env=environment,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             timeout=15,
             creationflags=creation_flags,
             check=False,

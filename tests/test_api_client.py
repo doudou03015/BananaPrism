@@ -46,7 +46,7 @@ def test_openrouter_generation_payload_is_exact(image_size: str) -> None:
     request = ApiClient.build_generation_request(
         provider="openrouter",
         api_key="secret-for-test",
-        model_id="google/current-ga-image-model",
+        model_id="google/gemini-nano-banana-3",
         prompt="a prism",
         image_size=image_size,
         aspect_ratio="16:9",
@@ -59,7 +59,7 @@ def test_openrouter_generation_payload_is_exact(image_size: str) -> None:
         "X-OpenRouter-Title": "BananaPrism",
     }
     assert request.payload == {
-        "model": "google/current-ga-image-model",
+        "model": "google/gemini-nano-banana-3",
         "modalities": ["image", "text"],
         "messages": [{"role": "user", "content": "a prism"}],
         "image_config": {"aspect_ratio": "16:9", "image_size": image_size},
@@ -92,7 +92,7 @@ def test_openrouter_4k_custom_chat_endpoint_stays_on_the_same_origin() -> None:
     request = ApiClient.build_generation_request(
         provider="openrouter",
         api_key="proxy-key-for-test",
-        model_id="google/gemini-3-pro-image",
+        model_id="google/gemini-nano-banana-2.1",
         prompt="a prism",
         image_size="4K",
         aspect_ratio="1:1",
@@ -107,7 +107,7 @@ def test_openrouter_4k_rejects_an_ambiguous_custom_endpoint() -> None:
         ApiClient.build_generation_request(
             provider="openrouter",
             api_key="proxy-key-for-test",
-            model_id="google/gemini-3-pro-image",
+            model_id="google/gemini-nano-banana-2.1",
             prompt="a prism",
             image_size="4K",
             aspect_ratio="1:1",
@@ -119,14 +119,14 @@ def test_aihubmix_generation_uses_gemini_native_endpoint_and_payload() -> None:
     request = ApiClient.build_generation_request(
         provider="aihubmix",
         api_key="test-key",
-        model_id="google/gemini-current-ga-image",
+        model_id="gemini-3.1-flash-image",
         prompt="banana",
         image_size="4K",
         aspect_ratio="1:1",
     )
     assert request.url == (
         "https://aihubmix.com/gemini/v1beta/models/"
-        "gemini-current-ga-image:streamGenerateContent"
+        "gemini-3.1-flash-image:streamGenerateContent"
     )
     assert request.headers == {
         "Content-Type": "application/json",
@@ -141,7 +141,7 @@ def test_aihubmix_generation_uses_gemini_native_endpoint_and_payload() -> None:
     }
 
 
-def test_image_size_validation_rejects_lowercase_and_unsupported_legacy_resolution() -> None:
+def test_image_size_validation_rejects_lowercase_and_retired_model() -> None:
     common = dict(
         provider="aihubmix",
         api_key="test-key",
@@ -150,13 +150,13 @@ def test_image_size_validation_rejects_lowercase_and_unsupported_legacy_resoluti
     )
     with pytest.raises(ValueError, match="Unsupported image size"):
         ApiClient.build_generation_request(
-            model_id="google/gemini-3.1-flash-image",
+            model_id="gemini-3.1-flash-image",
             image_size="4k",
             **common,
         )
-    with pytest.raises(ValueError, match="only 1K"):
+    with pytest.raises(ValueError, match="Unsupported model ID"):
         ApiClient.build_generation_request(
-            model_id="google/gemini-2.5-flash-image",
+            model_id="gemini-2.5-flash-image",
             image_size="2K",
             **common,
         )
@@ -167,14 +167,13 @@ def test_edit_payloads_preserve_recovered_provider_differences() -> None:
     annotated = png_bytes(2, 2)
     common = dict(
         api_key="test-key",
-        model_id="google/a-current-model",
         edit_prompt="replace the marked area",
         original_image=original,
         annotated_image=annotated,
         image_size="2K",
         aspect_ratio="4:3",
     )
-    openrouter = ApiClient.build_edit_request(provider="openrouter", **common)
+    openrouter = ApiClient.build_edit_request(provider="openrouter", model_id="google/gemini-3.1-flash-image", **common)
     content = openrouter.payload["messages"][0]["content"]
     assert [part["type"] for part in content] == [
         "text",
@@ -187,7 +186,7 @@ def test_edit_payloads_preserve_recovered_provider_differences() -> None:
     )
     assert content[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
 
-    aihubmix = ApiClient.build_edit_request(provider="aihubmix", **common)
+    aihubmix = ApiClient.build_edit_request(provider="aihubmix", model_id="gemini-3.1-flash-image", **common)
     parts = aihubmix.payload["contents"][0]["parts"]
     assert parts[2] == {
         "text": "IMAGE 2 — ANNOTATION GUIDE (bright red overlay = region to edit)."
@@ -245,7 +244,7 @@ def test_edit_payload_uses_color_guide_and_keeps_binary_mask_off_wire(
     request = ApiClient.build_edit_request(
         provider=provider,
         api_key="test-key",
-        model_id="google/gemini-3.1-flash-image",
+        model_id="google/gemini-3.1-flash-image" if provider == "openrouter" else "gemini-3.1-flash-image",
         edit_prompt="replace only the selected area",
         original_image=original,
         annotated_image=annotated,
@@ -290,7 +289,7 @@ def test_edit_payload_rejects_misaligned_guide_and_mask() -> None:
     common = dict(
         provider="aihubmix",
         api_key="test-key",
-        model_id="google/gemini-3.1-flash-image",
+        model_id="gemini-3.1-flash-image",
         edit_prompt="edit only the selection",
         original_image=png_bytes(8, 6),
         image_size="2K",
@@ -318,21 +317,20 @@ def test_edit_payload_rejects_misaligned_guide_and_mask() -> None:
 def test_bmp_edit_inputs_are_normalized_to_provider_compatible_jpeg() -> None:
     common = dict(
         api_key="test-key",
-        model_id="google/a-current-model",
         edit_prompt="edit",
         original_image=bmp_bytes(),
         annotated_image=bmp_bytes(),
         image_size="1K",
         aspect_ratio="1:1",
     )
-    openrouter = ApiClient.build_edit_request(provider="openrouter", **common)
+    openrouter = ApiClient.build_edit_request(provider="openrouter", model_id="google/gemini-3.1-flash-image", **common)
     url = openrouter.payload["messages"][0]["content"][1]["image_url"]["url"]
     assert url.startswith("data:image/jpeg;base64,")
     assert base64.b64decode(url.split(",", 1)[1], validate=True).startswith(
         b"\xff\xd8"
     )
 
-    aihubmix = ApiClient.build_edit_request(provider="aihubmix", **common)
+    aihubmix = ApiClient.build_edit_request(provider="aihubmix", model_id="gemini-3.1-flash-image", **common)
     inline = aihubmix.payload["contents"][0]["parts"][1]["inlineData"]
     assert inline["mimeType"] == "image/jpeg"
     assert base64.b64decode(inline["data"], validate=True).startswith(

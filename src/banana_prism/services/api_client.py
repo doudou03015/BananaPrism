@@ -14,22 +14,23 @@ import json
 import math
 import re
 import socket
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Callable, Iterable, Mapping, Sequence
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, Qt
 from PySide6.QtGui import QImage, QImageReader, QPainter
 
 from banana_prism.constants import (
+    AIHUBMIX_IMAGES_URL,
     MAX_IMAGE_PIXELS,
     MAX_RESPONSE_BYTES,
-    NANO_BANANA_21_MODEL_ID,
-    SIZES,
+    OPENROUTER_IMAGES_URL,
+    resolve_wire_model,
 )
+
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-OPENROUTER_IMAGES_URL = "https://openrouter.ai/api/v1/images"
 AIHUBMIX_URL = "https://aihubmix.com/gemini/v1beta"
 _DATA_URI_RE = re.compile(
     r"data:(image/[a-zA-Z0-9.+-]+);base64,([^\s\"'<>]+)",
@@ -77,12 +78,34 @@ class ApiRequest:
     url: str
     headers: Mapping[str, str] = field(repr=False)
     payload: Mapping[str, Any]
+    aihubmix_media: bool = False
 
     @property
     def body(self) -> bytes:
         return json.dumps(
             self.payload, ensure_ascii=False, separators=(",", ":")
         ).encode("utf-8")
+
+    def content_authorization(self, url: str, task_id: str | None) -> str | None:
+        """Authorize only this media task's documented, first-party content path."""
+        if self.provider is not Provider.AIHUBMIX or not self.aihubmix_media or not task_id:
+            return None
+        source, target, official = map(urlsplit, (self.url, url, AIHUBMIX_IMAGES_URL))
+        official_authorities = {official.netloc, f"{official.netloc}:443"}
+        if any(p.scheme != "https" or p.netloc.lower() not in official_authorities
+               for p in (source, target)) or source.path != official.path:
+            return None
+        # Never run a credential through percent decoding, path normalization,
+        # query forwarding, a proxy's origin, or another task's content route.
+        if "?" in url or "#" in url:
+            return None
+        match = re.fullmatch(
+            r"/ai/v1/images/([A-Za-z0-9_-][A-Za-z0-9._~-]*)/content/[A-Za-z0-9_-][A-Za-z0-9._~-]*",
+            target.path,
+        )
+        if match and match[1] == task_id:
+            return self.headers.get("Authorization")
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +124,7 @@ class ApiResult:
     remote_image_url: str | None = None
     input_tokens: int = 0
     output_tokens: int = 0
+    aihubmix_task_id: str | None = None  # scopes authenticated content downloads
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,10 +141,16 @@ def _provider(value: Provider | str) -> Provider:
 
 
 def _require_https_api_url(url: str) -> str:
-    parsed = urlsplit(url)
+    if not isinstance(url, str) or re.search(r"[\\\x00-\x20\x7f]", url):
+        raise ApiClientError("API endpoint contains unsupported URL components")
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError as exc:
+        raise ApiClientError("Invalid API endpoint") from exc
     if parsed.scheme.lower() != "https" or not parsed.hostname:
         raise ApiClientError("API endpoint must be an absolute HTTPS URL")
-    if parsed.username or parsed.password or parsed.fragment:
+    if parsed.username is not None or parsed.password is not None or parsed.fragment or port == 0:
         raise ApiClientError("API endpoint contains unsupported URL components")
     return url
 
@@ -384,17 +414,18 @@ def _fit_edit_wire_request(
 def validate_remote_image_url_syntax(url: str) -> tuple[str, int]:
     """Validate URL syntax and literal hosts without performing DNS."""
 
-    if not isinstance(url, str) or len(url) > 4096:
+    if not isinstance(url, str) or len(url) > 4096 or re.search(r"[\\\x00-\x20\x7f]", url):
         raise UnsafeImageUrlError("Remote image URL is invalid")
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError as exc:
+        raise UnsafeImageUrlError("Remote image URL is invalid") from exc
     if parsed.scheme.lower() != "https" or not parsed.hostname:
         raise UnsafeImageUrlError("Remote images must use an absolute HTTPS URL")
-    if parsed.username or parsed.password or parsed.fragment:
+    if parsed.username is not None or parsed.password is not None or parsed.fragment or port == 0:
         raise UnsafeImageUrlError("Remote image URL contains unsafe components")
-    try:
-        port = parsed.port or 443
-    except ValueError as exc:
-        raise UnsafeImageUrlError("Remote image URL has an invalid port") from exc
+    port = port or 443
     host = parsed.hostname.rstrip(".").lower()
     if host == "localhost" or host.endswith(".localhost"):
         raise UnsafeImageUrlError("Localhost image URLs are not allowed")
@@ -503,14 +534,13 @@ class ApiClient:
     ) -> ApiRequest:
         selected = _provider(provider)
         key = _validate_api_key(api_key)
-        if not model_id.strip():
-            raise ApiClientError("Model ID is required")
+        model = resolve_wire_model(selected.value, model_id)
+        if model is None:
+            raise ApiClientError(f"Unsupported model ID for {selected.value}: {model_id!r}")
         if not isinstance(prompt, str) or not prompt.strip():
             raise ApiClientError("Prompt is required")
-        if image_size not in SIZES:
-            raise ApiClientError(f"Unsupported image size: {image_size}")
-        if model_id.removeprefix("google/") == "gemini-2.5-flash-image" and image_size != "1K":
-            raise ApiClientError("Gemini 2.5 Flash Image supports only 1K output")
+        if image_size not in model.supported_sizes:
+            raise ApiClientError(f"Unsupported image size for {model.short_name}: {image_size}")
         if not aspect_ratio:
             raise ApiClientError("Image size and aspect ratio are required")
 
@@ -521,11 +551,14 @@ class ApiClient:
                 "HTTP-Referer": "https://github.com/doudou03015/BananaPrism",
                 "X-OpenRouter-Title": "BananaPrism",
             }
-            # Nano Banana 2.1's Images endpoint explicitly advertises 1K/2K/4K
-            # and reference images. Use that verified path at every resolution.
-            # Preserve older models' Chat path for 1K/2K and Images path for 4K.
-            # Never substitute another model or silently lower the resolution.
-            if image_size == "4K" or model_id == NANO_BANANA_21_MODEL_ID:
+            # OpenRouter's Chat Completions compatibility path currently rejects
+            # 4K for the GA Gemini image slug even though the dedicated Images
+            # API advertises that exact slug and resolution as supported.  Keep
+            # Chat for 1K/2K (it can return explanatory text), while routing 4K
+            # explicitly through the capability-aware Images API.  The requested
+            # model and resolution are preserved; there is no preview-model swap
+            # or silent downgrade.
+            if image_size == "4K":
                 url = ApiClient._openrouter_images_url(api_url or OPENROUTER_URL)
                 payload: Mapping[str, Any] = {
                     "model": model_id,
@@ -547,6 +580,21 @@ class ApiClient:
                 },
             }
             return ApiRequest(selected, url, headers, payload)
+
+        if model.aihubmix_media:
+            # A custom gateway's key belongs only to the configured origin. Do
+            # not rewrite e.g. api.aihubmix.com or a proxy to aihubmix.com.
+            base = urlsplit(_require_https_api_url(api_url or AIHUBMIX_IMAGES_URL))
+            url = urlunsplit(base._replace(path=urlsplit(AIHUBMIX_IMAGES_URL).path, query="", fragment=""))
+            headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}
+            payload = {
+                "model": model_id,
+                "prompt": prompt,
+                "aspect_ratio": aspect_ratio,
+                "resolution": image_size,
+                "n": 1,
+            }
+            return ApiRequest(selected, url, headers, payload, aihubmix_media=True)
 
         url = ApiClient._aihubmix_native_url(api_url or AIHUBMIX_URL, model_id)
         headers = {"Content-Type": "application/json", "x-goog-api-key": key}
@@ -623,45 +671,36 @@ class ApiClient:
                 f"{base64.b64encode(wire_annotation.data).decode('ascii')}"
             )
 
-            if selected is Provider.OPENROUTER:
-                payload = dict(request.payload)
-                if "messages" in payload:
-                    payload["messages"] = [
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": combined},
-                                {
-                                    "type": "image_url",
-                                    "image_url": {"url": original_uri},
-                                },
-                                {"type": "text", "text": annotation_label},
-                                {
-                                    "type": "image_url",
-                                    "image_url": {"url": annotation_uri},
-                                },
-                            ],
-                        }
-                    ]
+            payload = dict(request.payload)
+            if "prompt" in payload:
+                # Both Images APIs receive the same ordered JPEG pair. The
+                # lossless local mask defines the guide, not a third reference.
+                payload["prompt"] = (
+                    f"{combined}\n\n"
+                    "[Reference mapping]\n"
+                    "IMAGE 1 — ORIGINAL.\n"
+                    f"{annotation_label}"
+                )
+                if request.aihubmix_media:
+                    payload["images"] = [original_uri, annotation_uri]
                 else:
-                    # Images API keeps the same ordered, two-image contract as
-                    # Chat Completions.  The local mask has already defined the
-                    # colored guide and is intentionally not a third reference.
-                    payload["prompt"] = (
-                        f"{combined}\n\n"
-                        "[Reference mapping]\n"
-                        "IMAGE 1 — ORIGINAL.\n"
-                        f"{annotation_label}"
-                    )
                     payload["input_references"] = [
-                        {"type": "image_url", "image_url": {"url": original_uri}},
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": annotation_uri},
-                        },
+                        {"type": "image_url", "image_url": {"url": uri}}
+                        for uri in (original_uri, annotation_uri)
                     ]
+            elif selected is Provider.OPENROUTER:
+                payload["messages"] = [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": combined},
+                            {"type": "image_url", "image_url": {"url": original_uri}},
+                            {"type": "text", "text": annotation_label},
+                            {"type": "image_url", "image_url": {"url": annotation_uri}},
+                        ],
+                    }
+                ]
             else:
-                payload = dict(request.payload)
                 payload["contents"] = [
                     {
                         "role": "user",
@@ -687,7 +726,7 @@ class ApiClient:
                         ],
                     }
                 ]
-            return ApiRequest(request.provider, request.url, request.headers, payload)
+            return replace(request, payload=payload)
 
         return _fit_edit_wire_request(original, annotation, build_wire_request)
 
@@ -708,24 +747,14 @@ class ApiClient:
             path = path[: -len("/chat/completions")] + "/images"
             return base._replace(path=path).geturl()
         raise ApiClientError(
-            "OpenRouter image generation requires an Images API URL or a Chat Completions URL"
+            "OpenRouter 4K requires an Images API URL or a Chat Completions URL"
         )
 
     @staticmethod
     def _aihubmix_native_url(api_url: str, model_id: str) -> str:
         base = urlsplit(_require_https_api_url(api_url))
-        native_model = model_id.removeprefix("google/").strip()
-        if not native_model:
-            raise ApiClientError("AiHubMix requires a Gemini model ID")
-        encoded_model = quote(native_model, safe="._-")
-        # Buffer the complete 2.1 output: image generation must not mistake a
-        # stream containing only thinking parts for a completed image response.
-        method = (
-            "generateContent"
-            if native_model == NANO_BANANA_21_MODEL_ID.removeprefix("google/")
-            else "streamGenerateContent"
-        )
-        return f"{base.scheme}://{base.netloc}/gemini/v1beta/models/{encoded_model}:{method}"
+        encoded_model = quote(model_id, safe="._-")
+        return f"{base.scheme}://{base.netloc}/gemini/v1beta/models/{encoded_model}:streamGenerateContent"
 
     @staticmethod
     def parse_response(
@@ -733,6 +762,7 @@ class ApiClient:
         provider: Provider | str,
         body: bytes | bytearray | str,
         status_code: int,
+        aihubmix_media: bool | None = None,
         max_response_bytes: int = MAX_RESPONSE_BYTES,
         max_image_pixels: int = MAX_IMAGE_PIXELS,
     ) -> ApiResult:
@@ -744,7 +774,17 @@ class ApiClient:
             detail = ApiClient._error_detail(raw)
             suffix = f": {detail}" if detail else ""
             raise ApiProtocolError(f"API returned HTTP {status_code}{suffix}")
+        if aihubmix_media:
+            try:
+                task = json.loads(raw.decode("utf-8-sig"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise ApiProtocolError("Expected an AiHubMix image task object") from exc
+            return ApiClient._parse_image_task(task, max_response_bytes, max_image_pixels)
         documents = ApiClient._decode_documents(raw)
+        if selected is Provider.AIHUBMIX and aihubmix_media is None and len(documents) == 1:
+            task = documents[0]
+            if "output" in task or "status" in task or task.get("object") == "image":
+                return ApiClient._parse_image_task(task, max_response_bytes, max_image_pixels)
         ApiClient._raise_embedded_error(documents)
         text = ApiClient._extract_text(documents)
         input_tokens, output_tokens = ApiClient._extract_usage(documents, selected)
@@ -785,6 +825,41 @@ class ApiClient:
         if first_error:
             raise first_error
         return ApiResult(text=text, input_tokens=input_tokens, output_tokens=output_tokens)
+
+    @staticmethod
+    def _parse_image_task(task: Any, max_bytes: int, max_pixels: int) -> ApiResult:
+        if not isinstance(task, dict) or task.get("object", "image") != "image":
+            raise ApiProtocolError("Expected an AiHubMix image task object")
+        status = task.get("status")
+        if status != "completed" or task.get("error"):
+            detail = ApiClient._embedded_error_message(task["error"]) if task.get("error") else ""
+            raise ApiProtocolError(
+                f"AiHubMix image task did not complete (status: {str(status)[:80]})"
+                + (f": {detail}" if detail else "")
+            )
+        outputs = task.get("output")
+        if not isinstance(outputs, list):
+            raise ApiProtocolError("AiHubMix image task has no output array")
+        remote_url = None
+        for item in outputs:
+            if not isinstance(item, dict) or item.get("type", "file") != "file":
+                continue
+            if item.get("b64_json"):
+                mime = item.get("content_type")
+                if mime is not None and not isinstance(mime, str):
+                    raise ImageValidationError("Invalid image content type")
+                image = decode_base64_image(
+                    item["b64_json"], mime, max_bytes=max_bytes, max_pixels=max_pixels
+                )
+                return ApiResult(image=image)
+            if remote_url is None and item.get("content_url"):
+                remote_url = item["content_url"]
+        if remote_url is not None:
+            validate_remote_image_url_syntax(remote_url)
+            task_id = task.get("id")
+            return ApiResult(remote_image_url=remote_url,
+                             aihubmix_task_id=task_id if isinstance(task_id, str) else None)
+        raise ApiProtocolError("Completed AiHubMix image task returned no image output")
 
     @staticmethod
     def _decode_documents(raw: bytes) -> list[dict[str, Any]]:
@@ -858,6 +933,18 @@ class ApiClient:
         raise ApiProtocolError("Top-level JSON response must be an object or array")
 
     @staticmethod
+    def is_async_not_enabled(raw: bytes) -> bool:
+        """Recognize the documented gateway error, not a substring in arbitrary text."""
+        if len(raw) > 16_384:
+            return False
+        try:
+            document = json.loads(raw)
+        except (ValueError, RecursionError):
+            return False
+        error = document.get("error") if isinstance(document, dict) else None
+        return isinstance(error, dict) and error.get("code") == "async_not_enabled"
+
+    @staticmethod
     def _error_detail(raw: bytes) -> str:
         """Extract a bounded, single-line provider error without dumping payloads.
 
@@ -884,7 +971,7 @@ class ApiClient:
                 value = value.get("message") or value.get("detail") or ""
             else:
                 value = ""
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             value = raw[:4_096].decode("utf-8", "replace")
 
         text = re.sub(r"<[^>]{0,256}>", " ", str(value or ""))
@@ -1018,11 +1105,8 @@ class ApiClient:
             if mime and mime.lower().startswith("image/"):
                 return [_ImageCandidate(value, mime)]
             return []
-        if not isinstance(value, dict):
-            return []
-        # Gemini may return intermediate image drafts among thinking parts.
-        # Those are not final outputs, even when larger than the final image.
-        if value.get("thought"):
+        # Drafts from Gemini thinking parts are not final outputs.
+        if not isinstance(value, dict) or value.get("thought"):
             return []
         declared = (
             value.get("mime_type")

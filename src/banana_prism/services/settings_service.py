@@ -18,10 +18,10 @@ from typing import Any, cast
 
 from banana_prism.constants import (
     API_PROVIDERS,
-    DEFAULT_MODEL_INDEX,
+    DEFAULT_MODEL_KEY,
     DEFAULT_RATIO,
     LEGACY_APP_ID,
-    MODELS,
+    MODEL_BY_KEY,
     PROMPT_SAVE_LENGTH_DEFAULT,
     RATIOS,
     SECRET_SCHEMA_VERSION,
@@ -165,9 +165,23 @@ def validate_settings_document(document: object) -> dict[str, Any]:
     if not isinstance(document, dict):
         raise SettingsValidationError("settings must be a JSON object")
     _validate_non_secret_tree(document)
+    document = copy.deepcopy(document)
+    if "last_model_index" in document:
+        # v1.2.0 appended Nano Banana 2.1 at index 3. Older indices
+        # were 3.1 Flash, 2.5 Flash and 3 Pro; retired models fall back to Flash.
+        legacy_models = (
+            DEFAULT_MODEL_KEY,  # 3.1 Flash Image
+            DEFAULT_MODEL_KEY,  # Retired 2.5 Flash Image
+            DEFAULT_MODEL_KEY,  # Retired 3 Pro Image
+            "gemini-nano-banana-2.1",
+        )
+        legacy_index = document.pop("last_model_index")
+        if not _is_int(legacy_index) or not 0 <= legacy_index < len(legacy_models):
+            raise SettingsValidationError("last_model_index is out of range")
+        document.setdefault("last_model_key", legacy_models[legacy_index])
     allowed = {
         "schema_version",
-        "last_model_index",
+        "last_model_key",
         "last_size_index",
         "last_ratio",
         "last_output_format",
@@ -204,7 +218,11 @@ def validate_settings_document(document: object) -> dict[str, Any]:
     # These are display/export preferences rather than integrity-bearing
     # fields.  Recover only their known-safe values while retaining strict
     # validation for paths, presets, credentials and the rest of the schema.
-    document = copy.deepcopy(document)
+    model_key = document["last_model_key"]
+    if not isinstance(model_key, str):
+        raise SettingsValidationError("last_model_key must be text")
+    if model_key not in MODEL_BY_KEY:
+        document["last_model_key"] = DEFAULT_MODEL_KEY
     output_format = document.get("last_output_format")
     document["last_output_format"] = (
         output_format if isinstance(output_format, str) and output_format in _OUTPUT_FORMATS else "png"
@@ -224,9 +242,6 @@ def validate_settings_document(document: object) -> dict[str, Any]:
         else "red"
     )
 
-    model_index = document.get("last_model_index")
-    if not _is_int(model_index) or not 0 <= cast(int, model_index) < len(MODELS):
-        raise SettingsValidationError("last_model_index is out of range")
     size_index = document.get("last_size_index")
     if not _is_int(size_index) or not 0 <= cast(int, size_index) < len(SIZES):
         raise SettingsValidationError("last_size_index is out of range")
@@ -317,7 +332,7 @@ def default_settings_document(*, on_date: date | None = None) -> dict[str, Any]:
     current_date = on_date or date.today()
     return {
         "schema_version": SETTINGS_SCHEMA_VERSION,
-        "last_model_index": DEFAULT_MODEL_INDEX,
+        "last_model_key": DEFAULT_MODEL_KEY,
         "last_size_index": 0,
         "last_ratio": DEFAULT_RATIO,
         "last_output_format": "png",
@@ -335,7 +350,7 @@ def default_settings_document(*, on_date: date | None = None) -> dict[str, Any]:
     }
 
 
-def read_settings_document(path: Path) -> dict[str, Any]:
+def _read_settings_json(path: Path) -> object:
     try:
         size = path.stat().st_size
     except FileNotFoundError:
@@ -344,10 +359,13 @@ def read_settings_document(path: Path) -> dict[str, Any]:
         raise SettingsValidationError("settings file size is invalid")
     try:
         raw = path.read_bytes()
-        document = json.loads(raw.decode("utf-8"))
+        return json.loads(raw.decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise SettingsValidationError("settings file is not valid UTF-8 JSON") from exc
-    return validate_settings_document(document)
+
+
+def read_settings_document(path: Path) -> dict[str, Any]:
+    return validate_settings_document(_read_settings_json(path))
 
 
 def write_settings_document(path: Path, document: Mapping[str, Any]) -> dict[str, Any]:
@@ -437,12 +455,22 @@ class SettingsService:
                 )
 
         if self.path.exists():
-            self._data = read_settings_document(self.path)
+            self._data = self._load_verified_settings()
         else:
             candidate = default_settings_document()
             self._verify_secret_binding(candidate)
             self._data = write_settings_document(self.path, candidate)
-        self.verify_secret_binding()
+            self.verify_secret_binding()
+
+    def _load_verified_settings(self) -> dict[str, Any]:
+        raw = _read_settings_json(self.path)
+        candidate = validate_settings_document(raw)
+        self._verify_secret_binding(candidate)
+        if isinstance(raw, dict) and "last_model_index" in raw:
+            # Upgrade only the non-secret document, after checking its existing
+            # generation and credential references against the encrypted store.
+            return write_settings_document(self.path, candidate)
+        return candidate
 
     def as_dict(self) -> dict[str, Any]:
         with self._lock:
@@ -450,9 +478,7 @@ class SettingsService:
 
     def reload(self) -> None:
         with self._lock:
-            candidate = read_settings_document(self.path)
-            self._verify_secret_binding(candidate)
-            self._data = candidate
+            self._data = self._load_verified_settings()
 
     def save(self) -> None:
         """Compatibility flush; setters already commit synchronously."""
@@ -544,12 +570,12 @@ class SettingsService:
             self._commit(candidate)
 
     @property
-    def last_model_index(self) -> int:
-        return cast(int, self.get("last_model_index"))
+    def last_model_key(self) -> str:
+        return cast(str, self.get("last_model_key"))
 
-    @last_model_index.setter
-    def last_model_index(self, value: int) -> None:
-        self.set("last_model_index", value)
+    @last_model_key.setter
+    def last_model_key(self, value: str) -> None:
+        self.set("last_model_key", value)
 
     @property
     def last_size_index(self) -> int:

@@ -11,6 +11,7 @@ import pytest
 
 import banana_prism.services.migration_service as migration_module
 import banana_prism.services.settings_service as settings_module
+from banana_prism.constants import DEFAULT_MODEL_KEY
 from banana_prism.services.migration_service import (
     LegacySettingsValidationError,
     MigrationError,
@@ -79,20 +80,23 @@ def legacy_document() -> dict[str, object]:
     }
 
 
-def write_legacy(directory: Path) -> tuple[Path, bytes]:
+def write_legacy(directory: Path, *, model_index: int = 1) -> tuple[Path, bytes]:
     directory.mkdir(parents=True)
     path = directory / "settings.json"
-    raw = json.dumps(legacy_document(), ensure_ascii=False, indent=2).encode("utf-8")
+    document = legacy_document()
+    document["last_model_index"] = model_index
+    raw = json.dumps(document, ensure_ascii=False, indent=2).encode("utf-8")
     path.write_bytes(raw)
     return path, raw
 
 
+@pytest.mark.parametrize("legacy_index", [0, 1, 2])
 def test_migration_encrypts_backup_verifies_then_scrubs_and_is_idempotent(
-    tmp_path: Path,
+    tmp_path: Path, legacy_index: int,
 ) -> None:
     legacy_dir = tmp_path / "legacy"
     new_dir = tmp_path / "new"
-    legacy_path, original_raw = write_legacy(legacy_dir)
+    legacy_path, original_raw = write_legacy(legacy_dir, model_index=legacy_index)
     store = SecretStore(new_dir, backend=AuthenticatedTestBackend())
 
     settings = SettingsService(
@@ -104,10 +108,11 @@ def test_migration_encrypts_backup_verifies_then_scrubs_and_is_idempotent(
     assert settings.get_api_key("preset_0") == "primary-key"
     assert settings.get_api_key("preset_1") == "backup-key"
     assert settings.api_key == "primary-key"
-    assert settings.last_model_index == 1
     assert b"primary-key" not in settings.path.read_bytes()
     assert b"primary-key" not in store.path.read_bytes()
     assert b"stale-root-key-must-not-win" not in store.path.read_bytes()
+    assert settings.last_model_key == DEFAULT_MODEL_KEY
+    assert "last_model_index" not in json.loads(settings.path.read_text(encoding="utf-8"))
     assert settings.get("migration")["status"] == "complete"
 
     secret_document = store.load()

@@ -69,8 +69,8 @@ def decoded_dpi(data: bytes) -> tuple[float, float] | None:
 def generation_result() -> GenerationResult:
     request = GenerationRequest(
         prompt="a luminous banana prism",
-        model_id="google/gemini-test-image",
-        model_short_name="Nano/Banana",
+        model_id="google/gemini-nano-banana-3",
+        model_short_name="NanoBanana3",
         size="2K",
         ratio="4:3",
         preset_id="preset_abc",
@@ -94,8 +94,8 @@ def edit_result() -> EditResult:
         source_image_bytes=b"source",
         annotated_image_bytes=b"annotated",
         edit_prompt="add a hat",
-        model_id="google/gemini-test-image",
-        model_short_name="NanoBanana",
+        model_id="gemini-nano-banana-2.1",
+        model_short_name="NanoBanana2.1",
         size="4K",
         ratio="1:1",
         preset_id="preset_xyz",
@@ -132,6 +132,9 @@ def test_image_and_sidecar_commit_include_integrity_and_provenance(tmp_path: Pat
     assert metadata["schema_version"] == 1
     assert metadata["app_version"] == __version__
     assert metadata["provider"] == "openrouter"
+    assert metadata["model"] == "google/gemini-nano-banana-3"
+    assert metadata["model_short"] == "NanoBanana3"
+    assert "_NanoBanana3_" in image_path.name
     assert metadata["preset_id"] == "preset_abc"
     assert metadata["image_sha256"] == hashlib.sha256(result.image_bytes).hexdigest()
     assert metadata["output_dpi"] == [300.0, 300.0]
@@ -211,6 +214,9 @@ def test_edit_sidecar_records_actual_output_dpi_not_source_dpi(tmp_path: Path) -
     assert metadata["actual_output_format"] == "jpg"
     assert metadata["actual_dpi"] == [300.0, 300.0]
     assert metadata["provider"] == "aihubmix"
+    assert metadata["model"] == "gemini-nano-banana-2.1"
+    assert metadata["model_short"] == "NanoBanana2.1"
+    assert "_NanoBanana2.1_" in image_path.name
     assert metadata["preset_id"] == "preset_xyz"
     assert metadata["annotation_color"] == "green"
     assert metadata["selection_mask_format"] == "png"

@@ -4,9 +4,10 @@ import base64
 import json
 
 import pytest
-from PySide6.QtCore import QByteArray, QBuffer, QCoreApplication, QIODevice, QObject, QUrl, Signal
+from PySide6.QtCore import (QByteArray, QBuffer, QCoreApplication, QEventLoop, QIODevice,
+                            QObject, QTimer, QUrl, Signal)
 from PySide6.QtGui import QColor, QImage
-from PySide6.QtNetwork import QNetworkReply, QNetworkRequest
+from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
 from banana_prism.i18n import user_error_text
 from banana_prism.models import JobState
@@ -49,9 +50,10 @@ class FakeReply(QObject):
     def attribute(self, key):
         return self._attributes.get(key)
 
-    def rawHeader(self, name):
-        key = bytes(name).lower()
-        return QByteArray(self._headers.get(key, b""))
+    def rawHeader(self, name: str):
+        # PySide6 6.11 requires a string for QNetworkReply.rawHeader.
+        assert isinstance(name, str)
+        return QByteArray(self._headers.get(name.lower().encode("ascii"), b""))
 
     def error(self):
         return self._error
@@ -114,7 +116,7 @@ def request(provider: str = "openrouter"):
     return ApiClient.build_generation_request(
         provider=provider,
         api_key="test-key",
-        model_id="google/current-ga-image",
+        model_id="google/gemini-3.1-flash-image" if provider == "openrouter" else "gemini-3.1-flash-image",
         prompt="test",
         image_size="1K",
         aspect_ratio="1:1",
@@ -551,3 +553,190 @@ def test_remote_download_validates_content_type_and_image() -> None:
     assert successes[0][0] == started.job_id
     assert successes[0][1].image.data == raw
     assert service.state is JobState.IDLE
+
+
+_CONTENT = "https://aihubmix.com/ai/v1/images/task_a/content/result_b"
+
+
+def media_request(api_url=None):
+    return ApiClient.build_generation_request(
+        provider="aihubmix", api_key="test-key", model_id="gemini-nano-banana-2.1",
+        prompt="test", image_size="2K", aspect_ratio="1:1", api_url=api_url,
+    )
+
+
+def media_output(content_url):
+    return json.dumps({"id": "task_a", "object": "image", "status": "completed",
+                       "output": [{"type": "file", "content_url": content_url}]}).encode()
+
+
+@pytest.mark.parametrize("api_url,content_url,authorized", [
+    (None, _CONTENT, True),
+    (None, _CONTENT.replace("aihubmix.com/", "AIHUBMIX.com:443/"), True),
+    (None, _CONTENT.replace("task_a", "task_other"), False),
+    (None, _CONTENT.replace("aihubmix.com", "assets.aihubmix.com"), False),
+    (None, _CONTENT.replace("aihubmix.com", "aihubmix.com.other.test"), False),
+    (None, _CONTENT.replace("aihubmix.com", "aihubmix.com:444"), False),
+    (None, _CONTENT.replace("/images/", "/tasks/"), False),
+    (None, _CONTENT + "?destination=elsewhere", False),
+    (None, _CONTENT + "/", False),
+    (None, _CONTENT.replace("result_b", "../result_b"), False),
+    (None, _CONTENT.replace("result_b", "%2e%2e%2fprivate"), False),
+    ("https://gateway.example.test:444/chat", _CONTENT, False),
+    ("https://gateway.example.test:444/chat", _CONTENT.replace("aihubmix.com", "gateway.example.test:444"), False),
+])
+def test_media_bearer_is_scoped_to_official_post_origin_and_task(api_url, content_url, authorized):
+    app()
+    manager = FakeManager()
+    service = ImageService(network_manager=manager, host_lookup=lambda host, done: done(["93.184.216.34"]))
+    successes = []
+    service.success.connect(lambda job, result: successes.append(result))
+    service.start(media_request(api_url))
+    post, _, reply = manager.posts[0]
+    if api_url:
+        assert post.url().toString() == "https://gateway.example.test:444/ai/v1/images/generations"
+    else:
+        assert post.url().toString() == "https://aihubmix.com/ai/v1/images/generations"
+    assert bytes(post.rawHeader("Authorization")) == b"Bearer test-key"
+    reply.deliver(media_output(content_url))
+    get, content_reply = manager.gets[0]
+    assert bytes(get.rawHeader("Authorization")) == (b"Bearer test-key" if authorized else b"")
+    assert not get.hasRawHeader("x-goog-api-key")
+    assert get.url().host() == "93.184.216.34"
+    assert get.attribute(QNetworkRequest.Attribute.Http2AllowedAttribute) is False
+    assert get.attribute(QNetworkRequest.Attribute.AuthenticationReuseAttribute) == QNetworkRequest.LoadControl.Manual.value
+    assert get.peerVerifyName() == QUrl(content_url).host().lower()
+    content_reply.deliver(png_bytes(), headers={"Content-Type": "image/png"})
+    assert len(successes) == 1 and successes[0].image.data == png_bytes()
+
+
+def test_real_qt_reply_reads_headers_and_completes_media_download_offline():
+    app()
+    image = png_bytes()
+
+    class DataTransport(QNetworkAccessManager):
+        """Only data: URLs reach Qt; emulate the HTTP status that data: lacks."""
+        def actual_reply(self, mime: str, content: bytes):
+            encoded = base64.b64encode(content).decode("ascii")
+            local = QNetworkRequest(QUrl(f"data:{mime};base64,{encoded}"))
+            reply = super().get(local)
+            reply.setAttribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute, 200)
+            return reply
+
+        def post(self, request, body):
+            self.post_request = request
+            return self.actual_reply("application/json", media_output(_CONTENT))
+
+        def get(self, request):
+            self.get_request = request
+            return self.actual_reply("image/png", image)
+
+    manager = DataTransport()
+    service = ImageService(network_manager=manager, host_lookup=lambda host, done: done(["93.184.216.34"]))
+    loop = QEventLoop()
+    timeout = QTimer()
+    timeout.setSingleShot(True)
+    timeout.timeout.connect(loop.quit)
+    results = []
+    service.success.connect(lambda job, result: results.append(result))
+    service.terminal.connect(lambda job, state: loop.quit())
+    timeout.start(3000)
+    assert service.start(media_request()).accepted
+    loop.exec()
+    timeout.stop()
+    assert len(results) == 1 and results[0].image.data == image
+    assert manager.post_request.url().host() == "aihubmix.com"
+    assert manager.get_request.url().host() == "93.184.216.34"
+    assert manager.get_request.rawHeader("Host") == b"aihubmix.com"
+    assert manager.get_request.rawHeader("Authorization") == b"Bearer test-key"
+
+
+def test_media_content_redirect_rechecks_each_hop_and_never_reinstates_bearer():
+    app()
+    manager = FakeManager()
+    lookups = []
+
+    def lookup(host, callback):
+        lookups.append(host)
+        callback(["93.184.216.34"])
+
+    service = ImageService(network_manager=manager, host_lookup=lookup)
+    terminals = []
+    service.terminal.connect(lambda job, state: terminals.append(state))
+    service.start(media_request())
+    manager.posts[0][2].deliver(media_output(_CONTENT))
+    manager.gets[-1][1].deliver(b"", status=307, redirect="result_c")
+    assert bytes(manager.gets[-1][0].rawHeader("Authorization")) == b"Bearer test-key"
+    manager.gets[-1][1].deliver(b"", status=302, redirect="https://cdn.example.test/file")
+    assert not manager.gets[-1][0].hasRawHeader("Authorization")
+    manager.gets[-1][1].deliver(b"", status=302, redirect=_CONTENT)
+    assert not manager.gets[-1][0].hasRawHeader("Authorization")
+    manager.gets[-1][1].deliver(b"", status=302, redirect="http://aihubmix.com/file")
+    assert lookups == ["aihubmix.com", "aihubmix.com", "cdn.example.test", "aihubmix.com"]
+    assert len(manager.posts) == 1 and len(manager.gets) == 4
+    assert terminals == [TerminalState.ERROR]
+
+
+@pytest.mark.parametrize("mode", ["length", "chunk", "pixels", "mime", "private_dns"])
+def test_media_content_cannot_bypass_remote_limits_or_dns_validation(mode):
+    app()
+    manager = FakeManager()
+    ip = "10.0.0.1" if mode == "private_dns" else "93.184.216.34"
+    service = ImageService(network_manager=manager, host_lookup=lambda host, done: done([ip]),
+                           max_response_bytes=512, max_image_pixels=1 if mode == "pixels" else 4)
+    terminals = []
+    service.terminal.connect(lambda job, state: terminals.append(state))
+    service.start(media_request())
+    manager.posts[0][2].deliver(media_output(_CONTENT))
+    if mode == "private_dns":
+        assert not manager.gets
+    else:
+        headers = {"Content-Type": "image/jpeg" if mode == "mime" else "image/png"}
+        if mode == "length":
+            headers["Content-Length"] = "513"
+        manager.gets[0][1].deliver(b"x" * 513 if mode == "chunk" else png_bytes(), headers=headers)
+    assert terminals == [TerminalState.ERROR]
+    assert len(manager.posts) == 1
+
+
+@pytest.mark.parametrize("status,code,category", [
+    (403, "async_not_enabled", "async_not_enabled"), (403, "permission_denied", "http"),
+    (401, "async_not_enabled", "http"), (307, None, "http"),
+])
+def test_media_permission_error_and_post_redirect_never_replay(status, code, category):
+    app()
+    manager = FakeManager()
+    service = ImageService(network_manager=manager)
+    errors = []
+    service.error.connect(lambda job, message: errors.append(message))
+    service.start(media_request())
+    request, _, reply = manager.posts[0]
+    assert request.attribute(QNetworkRequest.Attribute.RedirectPolicyAttribute) == QNetworkRequest.RedirectPolicy.ManualRedirectPolicy
+    reply.deliver(json.dumps({"error": {"message": "test-key async_not_enabled", "code": code}}).encode(),
+                  status=status, redirect="https://other.example.test/collect" if status == 307 else None)
+    assert len(errors) == len(manager.posts) == 1 and not manager.gets
+    assert "test-key" not in errors[0]
+    diagnostic = json.loads(errors[0].removeprefix("BANANAPRISM_API_ERROR:"))
+    assert diagnostic["category"] == category and diagnostic["status"] == status
+    if code == "async_not_enabled" and status == 403:
+        assert "https://console.aihubmix.com/async-tasks" in user_error_text(errors[0])
+        assert "detail" not in diagnostic
+
+
+@pytest.mark.parametrize("route", ["openrouter", "aihubmix-native", "media-download"])
+def test_no_media_account_advice_or_replay_on_other_403s(route):
+    app()
+    manager = FakeManager()
+    service = ImageService(network_manager=manager, host_lookup=lambda host, done: done(["93.184.216.34"]))
+    errors = []
+    service.error.connect(lambda job, message: errors.append(user_error_text(message)))
+    if route == "media-download":
+        service.start(media_request())
+        manager.posts[0][2].deliver(media_output(_CONTENT))
+        reply = manager.gets[0][1]
+    else:
+        service.start(request("aihubmix" if route == "aihubmix-native" else "openrouter"))
+        reply = manager.posts[0][2]
+    reply.deliver(b'{"error":{"code":"async_not_enabled"}}', status=403)
+    assert len(errors) == 1 and "403" in errors[0] and "async-tasks" not in errors[0]
+    assert len(manager.posts) == 1 and len(manager.gets) == int(route == "media-download")
