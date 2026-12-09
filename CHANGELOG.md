@@ -2,6 +2,33 @@
 
 本项目遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.5.0] - 2026-12-09
+
+### Added
+
+- 自上一个 GitHub 版本 v1.3.0 起，新增直连 OpenAI 官方 Images API 的预设，支持文生图和局部蒙版编辑。1.4.0 为本地预览，首次 GitHub 发布包含以下完整的输出参数。
+- 选用 OpenAI 预设时，`gpt-image-2.6-flare` 和 `gpt-image-2.6-sunburst` 的文生图、局部蒙版编辑共用 1K、2K、4K 和自定义输出尺寸，三个预设档位均有 15 种宽高比。界面显示确切的请求像素宽高；自定义尺寸按 GPT-Image-2.6 的边长、比例和总像素数限制校验。
+- 两种模式均可独立设置渲染质量（`quality`：`auto`／`low`／`medium`／`high`／`xhigh`／`max`，默认 `auto`）和渲染前的规划复杂度（`complexity`：`low`／`medium`／`high`，默认 `high`）。两者都作为实际请求字段发送给 OpenAI。参见官方指南的[尺寸与质量](https://developers.openai.com/api/docs/guides/image-generation#size-and-quality-options)及[图像复杂度](https://developers.openai.com/api/docs/guides/image-generation#set-image-complexity)。
+- OpenAI 结果的 JSON sidecar 另存 `requested_width`、`requested_height`、`requested_quality` 和 `requested_complexity`，与实际结果信息分开。
+
+### Changed
+
+- OpenRouter、AiHubMix 的设置和流程不变。OpenAI 仍每次只请求一张 PNG；本地 PNG/JPEG 保存与 DPI 选项不变，不新增 GIF 等导出格式。不会自动重试 OpenAI 请求，本次未使用真实 OpenAI API 进行测试。
+- 新版可读取旧版设置，新字段缺失时使用默认值。旧版（含 1.4.0）不识别这些新增选项；如需保留回退能力，请在升级前备份设置和 DPAPI 加密凭据。
+
+## [1.4.0] - Windows x64 本地构建（未在 GitHub 发布）
+
+### Added
+
+- 新增直连 OpenAI 官方 Images API 的预设，使用 OpenAI 项目 API Key。`gpt-image-2.6-flare`（默认，适合快速迭代）和 `gpt-image-2.6-sunburst`（适合细节编辑）均支持文生图和局部蒙版编辑。两款模型于 [2026-11-04](https://developers.openai.com/api/docs/changelog) 发布。
+- 文生图以 JSON 请求固定端点 `https://api.openai.com/v1/images/generations`；编辑以 `multipart/form-data` 请求 `https://api.openai.com/v1/images/edits`，发送提示词、完整的标准化 PNG 源图（小于 50 MB）和同尺寸的 PNG alpha 蒙版（小于 4 MB，选区透明），不上传彩色标注图。蒙版不保证选区外像素不变。
+- 两种模式在本构建中提供 1024×1024、1536×1024、1024×1536 三种输出尺寸，每次请求一张 PNG，质量设为 `auto`。应用不会自动重试 OpenAI 请求；本构建没有使用真实 OpenAI API 请求进行测试。
+
+### Changed
+
+- OpenRouter 和 AiHubMix 的 Gemini 模型、接口及编辑流程不变；本地 PNG/JPEG 保存与 DPI 选项不变。
+- 支持升级旧版应用数据。旧版不识别 OpenAI 预设和相关设置；如需保留回退能力，请在升级前备份设置与加密凭据。
+
 ## [1.3.0] - 2026-12-09
 
 ### Added

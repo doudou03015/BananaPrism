@@ -20,6 +20,8 @@ from PySide6.QtNetwork import (
 from banana_prism.constants import (
     MAX_IMAGE_PIXELS,
     MAX_RESPONSE_BYTES,
+    OPENAI_EDITS_URL,
+    OPENAI_GENERATIONS_URL,
     REMOTE_IMAGE_TIMEOUT_MS,
     REQUEST_TIMEOUT_MS,
 )
@@ -30,6 +32,7 @@ from banana_prism.services.api_client import (
     ApiProtocolError,
     ApiRequest,
     ApiResult,
+    Provider,
     UnsafeImageUrlError,
     ensure_public_addresses,
     validate_image_bytes,
@@ -213,6 +216,10 @@ class ImageService(QObject):
         return request
 
     def _start_api_request(self, spec: ApiRequest) -> None:
+        if spec.provider == Provider.OPENAI:
+            expected = OPENAI_EDITS_URL if spec.multipart_body is not None else OPENAI_GENERATIONS_URL
+            if spec.url != expected:
+                raise ApiClientError("OpenAI Images requires its fixed official endpoint")
         is_long_edit = self._is_openrouter_4k_edit(spec)
         timeout_ms = (
             self._openrouter_4k_edit_timeout_ms
@@ -434,11 +441,14 @@ class ImageService(QObject):
                 status == 403 and self._api_request is not None
                 and self._api_request.aihubmix_media and ApiClient.is_async_not_enabled(data)
             )
+            # OpenAI HTTP bodies are untrusted and could echo the prompt or
+            # image fields. Report status without copying the raw error text.
+            openai = self._api_request is not None and self._api_request.provider is Provider.OPENAI
             self._finish(
                 TerminalState.ERROR,
                 self._provider_error(
                     "async_not_enabled" if async_not_enabled else "http",
-                    "" if async_not_enabled else ApiClient._error_detail(data),
+                    "" if async_not_enabled or openai else ApiClient._error_detail(data),
                     status=status,
                 ),
             )

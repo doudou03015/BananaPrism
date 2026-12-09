@@ -19,14 +19,25 @@ from typing import Any, cast
 from banana_prism.constants import (
     API_PROVIDERS,
     DEFAULT_MODEL_KEY,
+    DEFAULT_OPENAI_COMPLEXITY,
+    DEFAULT_OPENAI_CUSTOM_DIMENSIONS,
+    DEFAULT_OPENAI_MODEL_KEY,
+    DEFAULT_OPENAI_QUALITY,
     DEFAULT_RATIO,
     LEGACY_APP_ID,
-    MODEL_BY_KEY,
+    MODELS,
+    OPENAI_COMPLEXITIES,
+    OPENAI_MODELS,
+    OPENAI_QUALITIES,
+    OPENAI_RATIOS,
+    OPENAI_SIZES,
+    OPENAI_STANDARD_SIZE,
     PROMPT_SAVE_LENGTH_DEFAULT,
     RATIOS,
     SECRET_SCHEMA_VERSION,
     SETTINGS_SCHEMA_VERSION,
     SIZES,
+    is_openai_size_valid,
 )
 from banana_prism.models import ApiPreset
 from banana_prism.services.secret_store import SecretStore, atomic_write_bytes
@@ -179,7 +190,16 @@ def validate_settings_document(document: object) -> dict[str, Any]:
         if not _is_int(legacy_index) or not 0 <= legacy_index < len(legacy_models):
             raise SettingsValidationError("last_model_index is out of range")
         document.setdefault("last_model_key", legacy_models[legacy_index])
+    openai_choices = {
+        "last_openai_model_key": (tuple(model.key for model in OPENAI_MODELS), DEFAULT_OPENAI_MODEL_KEY),
+        "last_openai_ratio": (OPENAI_RATIOS, DEFAULT_RATIO),
+        "last_openai_size": (OPENAI_SIZES, OPENAI_STANDARD_SIZE),
+        "last_openai_quality": (OPENAI_QUALITIES, DEFAULT_OPENAI_QUALITY),
+        "last_openai_complexity": (OPENAI_COMPLEXITIES, DEFAULT_OPENAI_COMPLEXITY),
+    }
+    openai_fields = {*openai_choices, "last_openai_custom_dimensions"}
     allowed = {
+        *openai_fields,
         "schema_version",
         "last_model_key",
         "last_size_index",
@@ -199,10 +219,9 @@ def validate_settings_document(document: object) -> dict[str, Any]:
         "secret_store",
         "migration",
     }
-    # The three output/annotation preferences were added while schema v1 was
-    # already in the field.  Keep them optional on read so existing installs
-    # upgrade in place instead of being rejected as corrupt settings.
+    # Keep added preferences optional so existing schema-v1 profiles load.
     optional = {
+        *openai_fields,
         "secret_store",
         "migration",
         "last_output_format",
@@ -221,8 +240,18 @@ def validate_settings_document(document: object) -> dict[str, Any]:
     model_key = document["last_model_key"]
     if not isinstance(model_key, str):
         raise SettingsValidationError("last_model_key must be text")
-    if model_key not in MODEL_BY_KEY:
+    if model_key not in {model.key for model in MODELS}:
         document["last_model_key"] = DEFAULT_MODEL_KEY
+    # Don't add OpenAI-only fields to a profile until those settings are used.
+    for field, (choices, default) in openai_choices.items():
+        if field in document and document[field] not in choices:
+            document[field] = default
+    if "last_openai_custom_dimensions" in document:
+        pair = document["last_openai_custom_dimensions"]
+        dimensions = tuple(pair) if isinstance(pair, list) and len(pair) == 2 else None
+        document["last_openai_custom_dimensions"] = list(
+            dimensions if is_openai_size_valid(dimensions) else DEFAULT_OPENAI_CUSTOM_DIMENSIONS
+        )
     output_format = document.get("last_output_format")
     document["last_output_format"] = (
         output_format if isinstance(output_format, str) and output_format in _OUTPUT_FORMATS else "png"
@@ -863,11 +892,28 @@ class SettingsService:
         self.active_preset_id = preset_id
 
     def get_api_key(self, preset_id: str | None = None) -> str | None:
-        target = preset_id or self.active_preset_id
-        preset = next((item for item in self.api_presets if item["id"] == target), None)
-        if preset is None or not preset["credential_ref"]:
-            return None
-        return self.secret_store.get_credential(preset["credential_ref"])
+        return self._get_api_key(preset_id)
+
+    def resolve_api_key_for_provider(self, preset_id: str, provider: str) -> str | None:
+        """Resolve the current key only if this preset still uses the request's provider."""
+        return self._get_api_key(preset_id, expected_provider=provider)
+
+    def _get_api_key(
+        self, preset_id: str | None, *, expected_provider: str | None = None,
+    ) -> str | None:
+        # Hold the same lock as upsert/remove so a provider rebind cannot occur
+        # between the preset check and lookup of its credential reference.
+        with self._lock:
+            target = preset_id or self._data["active_preset_id"]
+            preset = next((item for item in self._data["api_presets"] if item["id"] == target), None)
+            if preset is None or not preset["credential_ref"]:
+                return None
+            provider = preset["provider"]
+            if expected_provider is not None and provider != expected_provider:
+                return None
+            return self.secret_store.get_credential(
+                preset["credential_ref"], expected_provider=provider,
+            )
 
     def has_credential(self, reference_or_preset_id: str) -> bool:
         if reference_or_preset_id.startswith("api:"):

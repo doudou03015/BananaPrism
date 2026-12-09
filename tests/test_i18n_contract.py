@@ -15,7 +15,7 @@ from banana_prism.i18n import (
     tr,
     user_error_text,
 )
-from banana_prism.constants import MODELS
+from banana_prism.constants import MODELS, OPENAI_MODELS
 
 
 UI_ROOT = Path(__file__).parents[1] / "src" / "banana_prism" / "ui"
@@ -69,7 +69,7 @@ def test_every_literal_ui_translation_key_exists_in_default_catalog() -> None:
                 if key_node.value not in known:
                     missing.append(f"{path.relative_to(UI_ROOT)}:{node.lineno}: {key_node.value}")
     assert not missing, "UI 使用了不存在的文案 key：\n" + "\n".join(missing)
-    assert all(model.label_key in known for model in MODELS)
+    assert all(model.label_key in known for model in (*MODELS, *OPENAI_MODELS))
 
 
 def test_translation_formats_dynamic_copy_and_partial_locale_falls_back() -> None:
@@ -92,6 +92,18 @@ def test_aihubmix_task_permission_error_points_to_account_setting() -> None:
     assert "OpenRouter" in message
     # A regular permission/billing error should not tell users to enable tasks.
     assert "async-tasks" not in user_error_text(error.replace("async_not_enabled", "http"))
+
+
+@pytest.mark.parametrize(("status", "guidance"), [(401, "API Key"), (403, "组织"), (429, "配额"), (500, "请求未完成")])
+def test_openai_http_diagnostic_is_scoped_and_does_not_echo_body(status: int, guidance: str) -> None:
+    error = (
+        'BANANAPRISM_API_ERROR:{"provider":"openai","category":"http",'
+        f'"status":{status},"detail":"private prompt async_not_enabled"}}'
+    )
+    message = user_error_text(error)
+    assert f"OpenAI 返回 HTTP {status}" in message
+    assert guidance in message
+    assert "async-tasks" not in message and "private prompt" not in message
 
 
 def test_unknown_translation_key_is_an_explicit_error() -> None:

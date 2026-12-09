@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Any, Iterator, cast
 
 from banana_prism.constants import (
-    API_PROVIDERS,
     DEFAULT_RATIO,
     LEGACY_APP_ID,
     PROMPT_SAVE_LENGTH_DEFAULT,
@@ -216,7 +215,8 @@ def _legacy_presets(
         if not isinstance(name, str) or len(name) > 256:
             raise LegacySettingsValidationError("legacy preset name is invalid")
         name = name.strip() or "未命名配置"
-        if provider not in API_PROVIDERS:
+        # Historical plaintext presets predate the OpenAI preset.
+        if provider not in ("openrouter", "aihubmix"):
             raise LegacySettingsValidationError("legacy provider is unsupported")
         if (
             not isinstance(api_key, str)

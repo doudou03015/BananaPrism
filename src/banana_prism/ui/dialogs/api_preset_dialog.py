@@ -16,7 +16,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from banana_prism.constants import AIHUBMIX_IMAGES_URL, API_PROVIDERS, OPENROUTER_IMAGES_URL
+from banana_prism.constants import (
+    AIHUBMIX_IMAGES_URL, API_PROVIDERS, OPENAI_EDITS_URL, OPENROUTER_IMAGES_URL,
+)
 from banana_prism.i18n import tr
 from banana_prism.models import ApiPreset
 from banana_prism.ui.widgets.wheel_safe_combo_box import WheelSafeComboBox
@@ -37,7 +39,7 @@ class ApiPresetDialog(QDialog):
         self.setMinimumWidth(460)
         self._preset_id = preset.preset_id if preset else uuid4().hex
         self._credential_ref = preset.credential_ref if preset else f"api:{self._preset_id}"
-        self._credential_present = credential_present
+        self._stored_provider = preset.provider if preset and credential_present else None
 
         self.name_edit = QLineEdit(preset.name if preset else "")
         self.name_edit.setObjectName("presetNameEdit")
@@ -53,16 +55,13 @@ class ApiPresetDialog(QDialog):
         self.api_key_edit = QLineEdit()
         self.api_key_edit.setObjectName("apiKeyEdit")
         self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.api_key_edit.setPlaceholderText(
-            tr(
-                "api_preset.placeholder.keep_key"
-                if credential_present
-                else "api_preset.placeholder.enter_key"
-            )
-        )
         self.endpoint_label = QLabel()
         self.endpoint_label.setWordWrap(True)
         self.endpoint_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._openai_help = QLabel()
+        self._openai_help.setWordWrap(True)
+        self._openai_help.setTextFormat(Qt.TextFormat.RichText)
+        self._openai_help.setOpenExternalLinks(True)
         self.provider_combo.currentIndexChanged.connect(self._refresh_endpoint)
         self._refresh_endpoint()
 
@@ -85,6 +84,7 @@ class ApiPresetDialog(QDialog):
 
         layout = QVBoxLayout(self)
         layout.addLayout(form)
+        layout.addWidget(self._openai_help)
         layout.addWidget(note)
         layout.addWidget(buttons)
         self.setStyleSheet(
@@ -102,7 +102,27 @@ class ApiPresetDialog(QDialog):
             endpoints.append(AIHUBMIX_IMAGES_URL)
         elif spec and spec.provider_id == "openrouter":
             endpoints.append(OPENROUTER_IMAGES_URL)
+        elif spec and spec.provider_id == "openai":
+            endpoints.append(OPENAI_EDITS_URL)
         self.endpoint_label.setText("\n".join(endpoints))
+        if spec and spec.provider_id == "openai":
+            self._openai_help.setText(
+                tr("api_preset.openai_key_link", key_url=spec.key_url)
+                + "<br>" + tr("api_preset.openai_access")
+            )
+            self._openai_help.show()
+        else:
+            self._openai_help.hide()
+        if self._can_keep_key():
+            placeholder = "api_preset.placeholder.keep_key"
+        elif self._stored_provider is not None:
+            placeholder = "api_preset.placeholder.replace_key"
+        else:
+            placeholder = "api_preset.placeholder.enter_key"
+        self.api_key_edit.setPlaceholderText(tr(placeholder))
+
+    def _can_keep_key(self) -> bool:
+        return self._stored_provider is not None and self.provider_combo.currentData() == self._stored_provider
 
     def _validate_and_accept(self) -> None:
         if not self.name_edit.text().strip():
@@ -120,12 +140,13 @@ class ApiPresetDialog(QDialog):
                 tr("api_preset.error.missing_provider.body"),
             )
             return
-        if not self._credential_present and not self.api_key_edit.text().strip():
-            QMessageBox.warning(
-                self,
-                tr("api_preset.error.missing_key.title"),
-                tr("api_preset.error.missing_key.body"),
+        if not self._can_keep_key() and not self.api_key_edit.text().strip():
+            message = (
+                "api_preset.error.replace_key"
+                if self._stored_provider is not None
+                else "api_preset.error.missing_key.body"
             )
+            QMessageBox.warning(self, tr("api_preset.error.missing_key.title"), tr(message))
             self.api_key_edit.setFocus()
             return
         self.accept()

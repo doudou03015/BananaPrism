@@ -19,6 +19,7 @@ from PySide6.QtCore import (
     QBuffer,
     QIODevice,
     QPoint,
+    QSignalBlocker,
     Qt,
     QTimer,
     QUrl,
@@ -46,6 +47,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
@@ -70,13 +72,30 @@ from banana_prism.constants import (
     DEFAULT_ANNOTATION_COLOR,
     DEFAULT_BRUSH_RADIUS,
     DEFAULT_MODEL_KEY,
+    DEFAULT_OPENAI_COMPLEXITY,
+    DEFAULT_OPENAI_CUSTOM_DIMENSIONS,
+    DEFAULT_OPENAI_MODEL_KEY,
+    DEFAULT_OPENAI_QUALITY,
     DEFAULT_RATIO,
-    MODELS,
     MODEL_BY_KEY,
+    OPENAI_COMPLEXITIES,
+    OPENAI_CUSTOM_SIZE,
+    OPENAI_EDGE_STEP,
+    OPENAI_MAX_ASPECT_RATIO,
+    OPENAI_MAX_EDGE,
+    OPENAI_MAX_PIXELS,
+    OPENAI_MIN_PIXELS,
+    OPENAI_PROMPT_MAX_CHARS,
+    OPENAI_QUALITIES,
+    OPENAI_RATIOS,
+    OPENAI_STANDARD_SIZE,
     RATIOS,
-    SIZE_DIMENSIONS,
     SIZES,
     ModelSpec,
+    is_openai_size_valid,
+    models_for_provider,
+    output_dimensions,
+    reduced_aspect_ratio,
     resolve_wire_model,
 )
 from banana_prism import __version__
@@ -165,8 +184,10 @@ class MainWindow(QMainWindow):
         self._queue_consecutive_failures = 0
         self._close_when_idle = False
         self._close_confirmed = False
-        self._console_runtime_presets: tuple[ApiPreset, ...] | None = None
+        self._console_runtime_presets: tuple[ApiPreset, ...] = ()
+        self._displayed_presets: dict[str, ApiPreset] = {}
         self._progress_stage_connected = False
+        self._openai_parameters: bool | None = None
 
         self._build_actions()
         self._build_ui()
@@ -350,12 +371,9 @@ class MainWindow(QMainWindow):
             QSizePolicy.Policy.Ignored,
             QSizePolicy.Policy.Fixed,
         )
-        for model in MODELS:
-            self._model_combo.addItem(tr(model.label_key), model.key)
         self._model_combo.currentIndexChanged.connect(self._on_model_changed)
         self._size_combo = WheelSafeComboBox()
         self._size_combo.setObjectName("sizeCombo")
-        self._size_combo.addItems(SIZES)
         self._size_combo.currentIndexChanged.connect(self._on_output_geometry_changed)
         layout.addWidget(QLabel(tr("main.field.api_preset")))
         layout.addWidget(self._preset_combo)
@@ -381,27 +399,47 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._aihubmix_access_hint)
         layout.addWidget(QLabel(tr("main.field.output_size")))
         layout.addWidget(self._size_combo)
-        layout.addWidget(QLabel(tr("main.field.output_ratio")))
+        self._ratio_label = QLabel(tr("main.field.output_ratio"))
+        layout.addWidget(self._ratio_label)
+        self._ratio_widget = QWidget()
         self._ratio_group = QButtonGroup(self)
         self._ratio_group.setExclusive(True)
-        ratio_grid = QGridLayout()
-        ratio_grid.setSpacing(5)
-        for index, ratio in enumerate(RATIOS):
-            button = QPushButton(ratio)
-            button.setCheckable(True)
-            button.setProperty("ratio", True)
-            button.setObjectName(f"ratio_{ratio.replace(':', '_')}")
-            self._ratio_group.addButton(button)
-            ratio_grid.addWidget(button, index // 3, index % 3)
+        self._ratio_grid = QGridLayout(self._ratio_widget)
+        self._ratio_grid.setContentsMargins(0, 0, 0, 0)
+        self._ratio_grid.setSpacing(5)
         self._ratio_group.buttonClicked.connect(self._on_output_geometry_changed)
-        layout.addLayout(ratio_grid)
+        layout.addWidget(self._ratio_widget)
+
+        self._custom_pixels_widget = QWidget()
+        pixels_grid = QGridLayout(self._custom_pixels_widget)
+        pixels_grid.setContentsMargins(0, 0, 0, 0)
+        pixels_grid.setSpacing(5)
+        self._custom_width = QLineEdit()
+        self._custom_width.setObjectName("openaiCustomWidth")
+        self._custom_height = QLineEdit()
+        self._custom_height.setObjectName("openaiCustomHeight")
+        for column, (field, name) in enumerate((
+            (self._custom_width, "openai.field.width"), (self._custom_height, "openai.field.height"),
+        )):
+            label = QLabel(tr(name))
+            label.setBuddy(field)
+            field.setAccessibleName(label.text())
+            label.setToolTip(self._openai_custom_size_help())
+            field.setToolTip(label.toolTip())
+            field.setInputMethodHints(Qt.InputMethodHint.ImhDigitsOnly)
+            field.textChanged.connect(self._update_estimated_pixel_dimensions)
+            field.editingFinished.connect(self._persist_parameter_choices)
+            pixels_grid.addWidget(label, 0, column)
+            pixels_grid.addWidget(field, 1, column)
+        self._custom_pixels_widget.hide()
+        layout.addWidget(self._custom_pixels_widget)
+
         self._pixel_dimensions_label = QLabel()
         self._pixel_dimensions_label.setObjectName("estimatedPixelDimensions")
         self._pixel_dimensions_label.setProperty("hint", True)
-        self._pixel_dimensions_label.setToolTip(
-            tr("main.parameters.estimated_pixels_tooltip")
-        )
+        self._pixel_dimensions_label.setWordWrap(True)
         layout.addWidget(self._pixel_dimensions_label)
+        self._build_openai_render_controls(layout)
 
         export_grid = QGridLayout()
         export_grid.setSpacing(5)
@@ -424,11 +462,37 @@ class MainWindow(QMainWindow):
         export_grid.addWidget(self._output_format_combo, 1, 0)
         export_grid.addWidget(self._output_dpi_combo, 1, 1)
         layout.addLayout(export_grid)
-        hint = QLabel(tr("main.parameters.note"))
-        hint.setWordWrap(True)
-        hint.setProperty("hint", True)
-        layout.addWidget(hint)
+        self._parameters_hint = QLabel(tr("main.parameters.note"))
+        self._parameters_hint.setWordWrap(True)
+        self._parameters_hint.setProperty("hint", True)
+        layout.addWidget(self._parameters_hint)
         return frame
+
+    def _build_openai_render_controls(self, layout: QVBoxLayout) -> None:
+        self._openai_render_widget = QWidget()
+        grid = QGridLayout(self._openai_render_widget)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(5)
+        self._openai_quality_combo = WheelSafeComboBox()
+        self._openai_quality_combo.setObjectName("openaiQualityCombo")
+        self._openai_complexity_combo = WheelSafeComboBox()
+        self._openai_complexity_combo.setObjectName("openaiComplexityCombo")
+        for column, (combo, field, choices) in enumerate((
+            (self._openai_quality_combo, "quality", OPENAI_QUALITIES),
+            (self._openai_complexity_combo, "complexity", OPENAI_COMPLEXITIES),
+        )):
+            label = QLabel(tr(f"openai.field.{field}"))
+            label.setBuddy(combo)
+            combo.setAccessibleName(label.text())
+            label.setToolTip(tr(f"openai.parameters.{field}_tooltip"))
+            combo.setToolTip(label.toolTip())
+            for choice in choices:
+                combo.addItem(tr(f"openai.{field}.{choice}"), choice)
+            combo.currentIndexChanged.connect(self._persist_parameter_choices)
+            grid.addWidget(label, 0, column)
+            grid.addWidget(combo, 1, column)
+        layout.addWidget(self._openai_render_widget)
+        self._openai_render_widget.hide()
 
     def _build_request_card(self) -> QWidget:
         frame, layout = self._card(tr("main.card.request"))
@@ -674,9 +738,6 @@ class MainWindow(QMainWindow):
         return all(self._write_setting(key, value) for key, value in values.items())
 
     def _load_preferences(self) -> None:
-        model_key = self._setting("last_model_key", DEFAULT_MODEL_KEY)
-        size_index = int(self._setting("last_size_index", 0) or 0)
-        ratio = str(self._setting("last_ratio", DEFAULT_RATIO) or DEFAULT_RATIO)
         output_format = str(
             self._setting("last_output_format", "png") or "png"
         ).lower()
@@ -714,33 +775,100 @@ class MainWindow(QMainWindow):
         finally:
             self._annotation_color_combo.blockSignals(False)
         self._preview.set_annotation_color(annotation_color)
-        self._update_annotation_guide()
+
+    def _load_provider_parameters(self, provider: str | None) -> None:
+        openai = provider == "openai"
+        self._openai_parameters = openai
+        if openai:
+            default = DEFAULT_OPENAI_MODEL_KEY
+            model_key = self._setting("last_openai_model_key", default)
+            preferred_size = self._setting("last_openai_size", OPENAI_STANDARD_SIZE)
+            ratio = self._setting("last_openai_ratio", DEFAULT_RATIO)
+            ratios = OPENAI_RATIOS
+            self._load_openai_render_preferences()
+        else:
+            default = DEFAULT_MODEL_KEY
+            model_key = self._setting("last_model_key", default)
+            size_index = int(self._setting("last_size_index", 0) or 0)
+            preferred_size = SIZES[max(0, min(len(SIZES) - 1, size_index))]
+            ratio = self._setting("last_ratio", DEFAULT_RATIO)
+            ratios = RATIOS
+
         self._model_combo.blockSignals(True)
         try:
+            self._model_combo.clear()
+            for model in models_for_provider(provider):
+                self._model_combo.addItem(tr(model.label_key), model.key)
             index = self._model_combo.findData(model_key)
             self._model_combo.setCurrentIndex(
-                index if index >= 0 else self._model_combo.findData(DEFAULT_MODEL_KEY)
+                index if index >= 0 else self._model_combo.findData(default)
             )
         finally:
             self._model_combo.blockSignals(False)
-        preferred_size = SIZES[max(0, min(len(SIZES) - 1, size_index))]
         self._refresh_supported_sizes(preferred_size)
-        button = next((item for item in self._ratio_group.buttons() if item.text() == ratio), None)
-        (button or self._ratio_group.buttons()[0]).setChecked(True)
+
+        for button in self._ratio_group.buttons():
+            self._ratio_group.removeButton(button)
+            self._ratio_grid.removeWidget(button)
+            button.hide()
+            button.setParent(None)
+            button.deleteLater()
+        if ratio not in ratios:
+            ratio = DEFAULT_RATIO
+        columns = 5 if openai else 3
+        for column in range(5):
+            self._ratio_grid.setColumnStretch(column, int(column < columns))
+        for index, value in enumerate(ratios):
+            button = QPushButton(value)
+            button.setCheckable(True)
+            button.setProperty("ratio", True)
+            button.setObjectName(f"ratio_{value.replace(':', '_')}")
+            self._ratio_group.addButton(button)
+            self._ratio_grid.addWidget(button, index // columns, index % columns)
+            button.setChecked(value == ratio)
+        self._openai_render_widget.setVisible(openai)
+        self._parameters_hint.setText(tr("openai.parameters.note" if openai else "main.parameters.note"))
         self._update_estimated_pixel_dimensions()
+
+    def _load_openai_render_preferences(self) -> None:
+        for combo, setting, default in (
+            (self._openai_quality_combo, "last_openai_quality", DEFAULT_OPENAI_QUALITY),
+            (self._openai_complexity_combo, "last_openai_complexity", DEFAULT_OPENAI_COMPLEXITY),
+        ):
+            with QSignalBlocker(combo):
+                index = combo.findData(self._setting(setting, default))
+                combo.setCurrentIndex(index if index >= 0 else combo.findData(default))
+        stored = self._setting("last_openai_custom_dimensions", None)
+        dimensions = tuple(stored) if isinstance(stored, (list, tuple)) and len(stored) == 2 else None
+        pair = dimensions if is_openai_size_valid(dimensions) else DEFAULT_OPENAI_CUSTOM_DIMENSIONS
+        for field, edge in zip((self._custom_width, self._custom_height), pair, strict=True):
+            with QSignalBlocker(field):
+                field.setText(str(edge))
 
     def _persist_parameter_choices(self, *_args: Any) -> None:
         if not hasattr(self, "_model_combo"):
             return
-        current_size = self._size_combo.currentText()
-        size_index = SIZES.index(current_size) if current_size in SIZES else 0
         values: dict[str, Any] = {
-            "last_model_key": self._current_model().key,
-            "last_size_index": size_index,
-            "last_ratio": self._selected_ratio(),
             "last_output_format": self._selected_output_format(),
             "last_output_dpi": self._selected_output_dpi(),
         }
+        size = self._size_combo.currentData()
+        if self._openai_parameters:
+            values.update(
+                last_openai_model_key=self._current_model().key,
+                last_openai_ratio=self._selected_ratio(),
+                last_openai_size=size,
+                last_openai_quality=self._openai_quality_combo.currentData(),
+                last_openai_complexity=self._openai_complexity_combo.currentData(),
+            )
+            if size == OPENAI_CUSTOM_SIZE and (pair := self._read_openai_custom_dimensions()) is not None:
+                values["last_openai_custom_dimensions"] = list(pair)
+        else:
+            values.update(
+                last_model_key=self._current_model().key,
+                last_size_index=SIZES.index(size),
+                last_ratio=self._selected_ratio(),
+            )
         if hasattr(self, "_annotation_color_combo"):
             values["last_annotation_color"] = self._selected_annotation_color()
         self._write_settings(values)
@@ -770,44 +898,55 @@ class MainWindow(QMainWindow):
         color_id = self._selected_annotation_color()
         if hasattr(self, "_preview"):
             self._preview.set_annotation_color(color_id)
-            if self._preview.has_selection():
-                self._preview.set_status(
-                    tr(
-                        "main.annotation.ready",
-                        color=tr(ANNOTATION_COLORS[color_id].label_key),
-                    )
-                )
+            self._on_selection_changed(self._preview.has_selection())
         self._write_setting("last_annotation_color", color_id)
         self._update_annotation_guide()
 
     def _update_annotation_guide(self) -> None:
         if not hasattr(self, "_annotation_guide"):
             return
-        spec = ANNOTATION_COLORS[self._selected_annotation_color()]
-        self._annotation_guide.setText(
-            tr("main.annotation.note", color=tr(spec.label_key))
+        if self._openai_parameters:
+            self._annotation_guide.setText(tr("main.annotation.openai_note"))
+        else:
+            spec = ANNOTATION_COLORS[self._selected_annotation_color()]
+            self._annotation_guide.setText(tr("main.annotation.note", color=tr(spec.label_key)))
+
+    @staticmethod
+    def _openai_custom_size_help() -> str:
+        return tr(
+            "openai.parameters.custom_invalid",
+            step=OPENAI_EDGE_STEP,
+            max_edge=OPENAI_MAX_EDGE,
+            aspect=OPENAI_MAX_ASPECT_RATIO,
+            min_pixels=f"{OPENAI_MIN_PIXELS:,}",
+            max_pixels=f"{OPENAI_MAX_PIXELS:,}",
         )
 
-    def _update_estimated_pixel_dimensions(self) -> None:
-        dimensions = SIZE_DIMENSIONS.get(self._size_combo.currentText(), {}).get(
-            self._selected_ratio()
+    def _update_estimated_pixel_dimensions(self, *_args: Any) -> None:
+        size, ratio, custom_dimensions = self._selected_output_geometry()
+        openai = self._openai_parameters
+        custom = openai and size == OPENAI_CUSTOM_SIZE
+        self._custom_pixels_widget.setVisible(bool(custom))
+        self._ratio_widget.setVisible(not custom)
+        self._ratio_label.setVisible(not custom)
+        self._pixel_dimensions_label.setToolTip(tr(
+            "openai.parameters.requested_pixels_tooltip"
+            if openai else "main.parameters.estimated_pixels_tooltip"
+        ))
+        dimensions = output_dimensions(
+            "openai" if openai else None, size, ratio, custom_dimensions=custom_dimensions,
         )
         if dimensions is None:
-            self._pixel_dimensions_label.setText(
-                tr("main.parameters.estimated_pixels_model")
-            )
-            return
-        self._pixel_dimensions_label.setText(
-            tr(
-                "main.parameters.estimated_pixels",
-                width=dimensions[0],
-                height=dimensions[1],
-            )
-        )
+            text = self._openai_custom_size_help() if custom else tr("main.parameters.estimated_pixels_model")
+        elif openai:
+            text = tr("openai.parameters.requested_pixels", width=dimensions[0], height=dimensions[1], ratio=ratio)
+        else:
+            text = tr("main.parameters.estimated_pixels", width=dimensions[0], height=dimensions[1])
+        self._pixel_dimensions_label.setText(text)
 
     def _on_model_changed(self, *_args: Any) -> None:
         self._refresh_model_information()
-        self._refresh_supported_sizes(self._size_combo.currentText())
+        self._refresh_supported_sizes()
         self._persist_parameter_choices()
         self._update_estimated_pixel_dimensions()
 
@@ -815,31 +954,29 @@ class MainWindow(QMainWindow):
         """Expose only output sizes supported by the selected model."""
 
         model = self._current_model()
-        selected = str(preferred_size or self._size_combo.currentText() or "")
-        allowed = tuple(size for size in SIZES if size in model.supported_sizes) or ("1K",)
-        self._size_combo.blockSignals(True)
-        try:
+        selected = preferred_size or self._size_combo.currentData()
+        with QSignalBlocker(self._size_combo):
             self._size_combo.clear()
-            self._size_combo.addItems(allowed)
-            self._size_combo.setCurrentText(selected if selected in allowed else allowed[0])
-        finally:
-            self._size_combo.blockSignals(False)
+            for size in model.supported_sizes:
+                label = size
+                if self._openai_parameters:
+                    label = tr("openai.size.custom") if size == OPENAI_CUSTOM_SIZE else tr("openai.size.tier", size=size)
+                self._size_combo.addItem(label, size)
+            self._size_combo.setCurrentIndex(max(0, self._size_combo.findData(selected)))
 
     def _available_presets(self) -> tuple[ApiPreset, ...]:
-        if self._console_runtime_presets is not None:
-            return self._console_runtime_presets
-        service = self._settings_service
-        if service is None:
-            return ()
-        raw = getattr(service, "presets", None)
-        if callable(raw):
-            raw = raw()
+        # The console's copy may outlive its dialog. Prefer the authoritative
+        # settings source even when it is empty (e.g. a preset was removed).
+        raw = None
+        for name in ("list_presets", "presets", "api_presets"):
+            value = getattr(self._settings_service, name, None)
+            raw = value() if callable(value) else value
+            if raw is not None:
+                break
         if raw is None:
-            raw = getattr(service, "api_presets", ())
-            if callable(raw):
-                raw = raw()
+            return self._console_runtime_presets
         result: list[ApiPreset] = []
-        for item in raw or ():
+        for item in raw:
             if isinstance(item, ApiPreset):
                 result.append(item)
             elif isinstance(item, dict):
@@ -858,7 +995,8 @@ class MainWindow(QMainWindow):
     def _refresh_presets(self) -> None:
         current = str(self._preset_combo.currentData() or "") if self._preset_combo.count() else ""
         active = str(self._setting("active_preset_id", "") or current)
-        presets = self._available_presets()
+        presets = tuple(preset for preset in self._available_presets() if preset.provider in API_PROVIDERS)
+        self._displayed_presets = {preset.preset_id: preset for preset in presets}
         self._preset_combo.blockSignals(True)
         self._preset_combo.clear()
         for preset in presets:
@@ -881,15 +1019,19 @@ class MainWindow(QMainWindow):
     def _refresh_model_information(self) -> None:
         preset = self._active_preset()
         provider = preset.provider if preset else None
-        # Only labels are provider-specific. Do not rebuild the list or change
-        # the selected product when the user switches or edits a preset.
+        if self._openai_parameters != (provider == "openai"):
+            self._load_provider_parameters(provider)
+            self._on_selection_changed(self._preview.has_selection())
+        # OpenRouter and AiHubMix share a model family; retain its selection.
         for index in range(self._model_combo.count()):
             model = MODEL_BY_KEY[self._model_combo.itemData(index)]
             label = model.wire_id(provider) if provider == "openrouter" else tr(model.label_key)
             self._model_combo.setItemText(index, label)
 
         model = self._current_model()
-        if provider is None:
+        if provider == "openai":
+            dates = tr("main.model.openai_release_date", release_date=model.platform_release_date(provider))
+        elif provider is None:
             dates = tr("main.model.google_release_date", google_date=model.google_release_date)
         else:
             dates = tr(
@@ -900,12 +1042,16 @@ class MainWindow(QMainWindow):
             )
         self._model_release_label.setText(dates)
         self._aihubmix_access_hint.setVisible(provider == "aihubmix" and model.aihubmix_media)
+        self._update_annotation_guide()
+        self._update_estimated_pixel_dimensions()
 
     def _active_preset(self) -> ApiPreset | None:
+        # Read what the user saw. Dispatch separately checks the live preset so
+        # a background provider change cannot silently alter the request.
         preset_id = str(self._preset_combo.currentData() or "")
-        return self._preset_snapshot(preset_id)
+        return self._displayed_presets.get(preset_id)
 
-    def _preset_snapshot(self, preset_id: str) -> ApiPreset | None:
+    def _live_preset(self, preset_id: str) -> ApiPreset | None:
         return next(
             (
                 preset for preset in self._available_presets()
@@ -914,25 +1060,26 @@ class MainWindow(QMainWindow):
             None,
         )
 
-    def _resolve_api_key(self, preset_id: str) -> str | None:
+    def _resolve_api_key(self, preset: ApiPreset) -> str | None:
         """Resolve a credential only at dispatch time; never cache or log it."""
         service = self._settings_service
         if service is None:
             return None
-        for name in ("get_api_key", "resolve_api_key", "get_credential_for_preset"):
-            method = getattr(service, name, None)
-            if callable(method):
-                try:
-                    value = method(preset_id)
-                except Exception as exc:
-                    raise RuntimeError(
-                        tr("main.credential.read_failed", error=user_error_text(exc))
-                    ) from exc
+        try:
+            bound_lookup = getattr(service, "resolve_api_key_for_provider", None)
+            if callable(bound_lookup):
+                value = bound_lookup(preset.preset_id, preset.provider)
                 return str(value) if value else None
-        # Test fakes may intentionally expose this compatibility property.  Never
-        # inspect a preset mapping for api_key.
-        value = getattr(service, "api_key", None)
-        return str(value) if value else None
+            for name in ("get_api_key", "resolve_api_key", "get_credential_for_preset"):
+                method = getattr(service, name, None)
+                if callable(method):
+                    value = method(preset.preset_id)
+                    return str(value) if value else None
+            # Compatibility for test fakes; never read a key from a preset mapping.
+            value = getattr(service, "api_key", None)
+            return str(value) if value else None
+        except Exception as exc:
+            raise RuntimeError(tr("main.credential.read_failed", error=user_error_text(exc))) from exc
 
     # -------------------------------------------------------------- service adapter
     def _bind_service_signals(self) -> None:
@@ -979,6 +1126,16 @@ class MainWindow(QMainWindow):
             return bool(is_running())
         return self._current_job is not None
 
+    @staticmethod
+    def _openai_transport_options(request: GenerationRequest | EditRequest) -> dict[str, Any]:
+        if request.provider != "openai":
+            return {}
+        return {
+            "quality": request.openai_quality,
+            "complexity": request.openai_complexity,
+            "custom_dimensions": request.custom_dimensions,
+        }
+
     def _dispatch_generation(self, context: _JobContext, api_key: str) -> tuple[bool, str | None, str]:
         request = context.request
         assert isinstance(request, GenerationRequest)
@@ -990,6 +1147,7 @@ class MainWindow(QMainWindow):
             "image_size": request.size,
             "aspect_ratio": request.ratio,
             "api_url": None,  # Select the built-in endpoint by provider/model in ApiClient.
+            **self._openai_transport_options(request),
         }
         return self._invoke_start("generation", request, kwargs)
 
@@ -1008,6 +1166,7 @@ class MainWindow(QMainWindow):
             "image_size": request.size,
             "aspect_ratio": request.ratio,
             "api_url": None,  # Select the built-in endpoint by provider/model in ApiClient.
+            **self._openai_transport_options(request),
         }
         return self._invoke_start("edit", request, kwargs)
 
@@ -1063,19 +1222,64 @@ class MainWindow(QMainWindow):
         button = self._ratio_group.checkedButton()
         return button.text() if button is not None else DEFAULT_RATIO
 
+    def _read_openai_custom_dimensions(self) -> tuple[int, int] | None:
+        width = self._custom_width.text().strip()
+        height = self._custom_height.text().strip()
+        # Reject out-of-range text rather than letting a spinner clamp it or
+        # a max-length edit silently turn 38400 into 3840.
+        if not all(0 < len(s) <= len(str(OPENAI_MAX_EDGE)) and s.isascii() and s.isdecimal()
+                   for s in (width, height)):
+            return None
+        dimensions = (int(width), int(height))
+        return dimensions if is_openai_size_valid(dimensions) else None
+
+    def _selected_output_geometry(self) -> tuple[str, str, tuple[int, int] | None]:
+        size = str(self._size_combo.currentData() or "")
+        ratio = self._selected_ratio()
+        pair = self._read_openai_custom_dimensions() if size == OPENAI_CUSTOM_SIZE else None
+        return size, reduced_aspect_ratio(pair) if pair is not None else ratio, pair
+
+    def _checked_output_geometry(self, preset: ApiPreset) -> tuple[str, str, tuple[int, int] | None] | None:
+        size, ratio, pair = self._selected_output_geometry()
+        if output_dimensions(preset.provider, size, ratio, custom_dimensions=pair) is not None:
+            return size, ratio, pair
+        if preset.provider == "openai" and size == OPENAI_CUSTOM_SIZE:
+            QMessageBox.warning(self, tr("openai.error.size.title"), self._openai_custom_size_help())
+        else:
+            self._terminal_message("error", tr("main.error.api.parameters"))
+        return None
+
     def _current_model(self) -> ModelSpec:
         return MODEL_BY_KEY[self._model_combo.currentData()]
 
-    def _generation_request(self, prompt: str, preset: ApiPreset) -> GenerationRequest:
+    def _check_prompt_length(self, provider: str, prompt: str) -> bool:
+        if provider != "openai" or len(prompt) <= OPENAI_PROMPT_MAX_CHARS:
+            return True
+        QMessageBox.warning(
+            self,
+            tr("main.error.prompt.too_long_title"),
+            tr("main.error.prompt.too_long_openai", limit=OPENAI_PROMPT_MAX_CHARS),
+        )
+        return False
+
+    def _generation_request(self, prompt: str, preset: ApiPreset) -> GenerationRequest | None:
+        geometry = self._checked_output_geometry(preset)
+        if geometry is None:
+            return None
+        size, ratio, pair = geometry
+        openai = preset.provider == "openai"
         model = self._current_model()
         return GenerationRequest(
             prompt=prompt,
             model_id=model.wire_id(preset.provider),
             model_short_name=model.short_name,
-            size=self._size_combo.currentText(),
-            ratio=self._selected_ratio(),
+            size=size,
+            ratio=ratio,
             preset_id=preset.preset_id,
             provider=preset.provider,
+            custom_dimensions=pair,
+            openai_quality=self._openai_quality_combo.currentData() if openai else DEFAULT_OPENAI_QUALITY,
+            openai_complexity=self._openai_complexity_combo.currentData() if openai else DEFAULT_OPENAI_COMPLEXITY,
             requested_output_format=self._selected_output_format(),
             requested_dpi=self._selected_output_dpi(),
         )
@@ -1122,8 +1326,10 @@ class MainWindow(QMainWindow):
                 tr("main.error.api.add_and_select"),
             )
             return False
+        if not self._check_prompt_length(preset.provider, prompt):
+            return False
         request = self._generation_request(prompt, preset)
-        return self._start_context(_JobContext("generation", request, preset))
+        return request is not None and self._start_context(_JobContext("generation", request, preset))
 
     def _on_edit_clicked(self) -> None:
         self.begin_edit()
@@ -1160,14 +1366,23 @@ class MainWindow(QMainWindow):
                 tr("main.error.api.add_and_select"),
             )
             return False
-        annotated = self._preview.get_annotated_bytes()
-        if not annotated or not annotated.startswith(b"\x89PNG\r\n\x1a\n"):
-            QMessageBox.warning(
-                self,
-                tr("main.error.annotation.title"),
-                tr("main.error.annotation.body"),
-            )
+        if not self._check_prompt_length(preset.provider, prompt):
             return False
+        geometry = self._checked_output_geometry(preset)
+        if geometry is None:
+            return False
+        size, ratio, pair = geometry
+        openai = preset.provider == "openai"
+        annotated = b""
+        if not openai:
+            annotated = self._preview.get_annotated_bytes()
+            if not annotated or not annotated.startswith(b"\x89PNG\r\n\x1a\n"):
+                QMessageBox.warning(
+                    self,
+                    tr("main.error.annotation.title"),
+                    tr("main.error.annotation.body"),
+                )
+                return False
         selection_mask = self._preview.get_selection_mask_bytes()
         if not selection_mask or not selection_mask.startswith(b"\x89PNG\r\n\x1a\n"):
             QMessageBox.warning(
@@ -1183,16 +1398,16 @@ class MainWindow(QMainWindow):
             edit_prompt=prompt,
             model_id=model.wire_id(preset.provider),
             model_short_name=model.short_name,
-            size=self._size_combo.currentText(),
-            ratio=self._selected_ratio(),
+            size=size,
+            ratio=ratio,
             preset_id=preset.preset_id,
             provider=preset.provider,
+            custom_dimensions=pair,
+            openai_quality=self._openai_quality_combo.currentData() if openai else DEFAULT_OPENAI_QUALITY,
+            openai_complexity=self._openai_complexity_combo.currentData() if openai else DEFAULT_OPENAI_COMPLEXITY,
             source_fmt=self._work_fmt,
             source_dpi=self._work_source_dpi,
-            # ApiClient creates two JPEG 95 wire copies and may synchronously
-            # downscale both by the same factor to stay below its upload budget.
-            # The original/local working bytes remain untouched.
-            wire_source_fmt="jpeg",
+            wire_source_fmt="png" if openai else "jpeg",
             selection_mask_bytes=selection_mask,
             annotation_color=self._selected_annotation_color(),
             requested_output_format=self._selected_output_format(),
@@ -1212,8 +1427,30 @@ class MainWindow(QMainWindow):
         if self._current_job is not None or self._service_busy():
             self._log("warn", tr("main.job.already_running"))
             return False
+        live = self._live_preset(context.preset.preset_id)
+        if live is None or live.provider != context.preset.provider:
+            self._refresh_presets()
+            self._terminal_message("error", tr("main.error.api.preset_changed"))
+            return False
+        request = context.request
+        model = resolve_wire_model(live.provider, request.model_id)
+        if (
+            request.provider != live.provider
+            or model is None
+            or request.size not in model.supported_sizes
+            or output_dimensions(
+                live.provider, request.size, request.ratio, custom_dimensions=request.custom_dimensions,
+            ) is None
+            or (live.provider == "openai" and (
+                request.openai_quality not in OPENAI_QUALITIES
+                or request.openai_complexity not in OPENAI_COMPLEXITIES
+            ))
+        ):
+            self._terminal_message("error", tr("main.error.api.parameters"))
+            return False
+        # Re-resolve the key only now: same-provider key rotation is allowed.
         try:
-            api_key = self._resolve_api_key(context.preset.preset_id)
+            api_key = self._resolve_api_key(live)
         except RuntimeError as exc:
             self._terminal_message("error", user_error_text(exc))
             return False
@@ -1645,14 +1882,24 @@ class MainWindow(QMainWindow):
                 tr("main.queue.preset_required"),
             )
             return
+        if not self._check_prompt_length(preset.provider, prompt):
+            return
+        request = self._generation_request(prompt, preset)
+        if request is None:
+            return
+        openai = request.provider == "openai"
         task = QueuedTask(
-            prompt=prompt,
-            preset_id=preset.preset_id,
+            prompt=request.prompt,
+            preset_id=request.preset_id,
             model_key=self._current_model().key,
-            size_index=SIZES.index(self._size_combo.currentText()),
-            ratio=self._selected_ratio(),
-            output_format=self._selected_output_format(),
-            output_dpi=self._selected_output_dpi(),
+            size_index=None if openai else SIZES.index(request.size),
+            ratio=request.ratio,
+            output_format=request.requested_output_format,
+            output_dpi=request.requested_dpi,
+            openai_size=request.size if openai else None,
+            custom_dimensions=request.custom_dimensions,
+            openai_quality=request.openai_quality,
+            openai_complexity=request.openai_complexity,
         )
         self._queue.append(task)
         self._queue_presets[id(task)] = preset
@@ -1688,7 +1935,7 @@ class MainWindow(QMainWindow):
             return
         task = self._queue[index]
         display_snapshot = self._queue_presets.get(id(task))
-        preset = self._preset_snapshot(task.preset_id)
+        preset = self._live_preset(task.preset_id)
         if display_snapshot is None or preset is None:
             self._queue_terminal(
                 task,
@@ -1697,27 +1944,35 @@ class MainWindow(QMainWindow):
             )
             return
         model = MODEL_BY_KEY.get(task.model_key)
-        if model is None:
+        openai = preset.provider == "openai"
+        if ((display_snapshot.provider == "openai") != openai
+                or model is None or not model.supports_provider(preset.provider)):
             self._queue_terminal(task, "failed", tr("main.queue.model_unavailable"))
             return
-        size_index = max(0, min(len(SIZES) - 1, task.size_index))
-        if SIZES[size_index] not in model.supported_sizes:
-            self._queue_terminal(
-                task,
-                "failed",
-                tr("main.queue.unsupported_size"),
-            )
+        index_snapshot = task.size_index
+        if openai:
+            size = task.openai_size
+        else:
+            size = SIZES[index_snapshot] if type(index_snapshot) is int and 0 <= index_snapshot < len(SIZES) else None
+        if size is None or size not in model.supported_sizes:
+            self._queue_terminal(task, "failed", tr("main.queue.unsupported_size"))
+            return
+        if output_dimensions(preset.provider, size, task.ratio, custom_dimensions=task.custom_dimensions) is None:
+            self._queue_terminal(task, "failed", tr("main.queue.unsupported_ratio"))
             return
         request = GenerationRequest(
             prompt=task.prompt,
             model_id=model.wire_id(preset.provider),
             model_short_name=model.short_name,
-            size=SIZES[size_index],
+            size=size,
             ratio=task.ratio,
             preset_id=preset.preset_id,
             provider=preset.provider,
             requested_output_format=task.output_format,
             requested_dpi=task.output_dpi,
+            custom_dimensions=task.custom_dimensions,
+            openai_quality=task.openai_quality,
+            openai_complexity=task.openai_complexity,
         )
         context = _JobContext("generation", request, preset, queue_task=task)
         task.status = QueueStatus.RUNNING
@@ -2074,11 +2329,13 @@ class MainWindow(QMainWindow):
         self._preview.set_brush_radius(value)
 
     def _on_selection_changed(self, selected: bool) -> None:
-        if selected:
+        if not selected:
+            return
+        if self._openai_parameters:
+            self._preview.set_status(tr("main.annotation.openai_ready"))
+        else:
             color = ANNOTATION_COLORS[self._selected_annotation_color()]
-            self._preview.set_status(
-                tr("main.annotation.ready", color=tr(color.label_key))
-            )
+            self._preview.set_status(tr("main.annotation.ready", color=tr(color.label_key)))
 
     def _preview_clear_selection(self) -> None:
         self._preview.clear_selection()

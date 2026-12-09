@@ -445,9 +445,10 @@ def test_invalid_active_preset_is_repaired_without_losing_credentials(tmp_path: 
             dict(document["api_presets"][0])
         ),
         lambda document: document["api_presets"][0].update(provider="unknown"),
+        lambda document: document["api_presets"][0].update(provider="openai"),
         lambda document: document["api_presets"][0].update(api_key="x" * 4097),
     ],
-    ids=("wrong-type", "duplicate-id", "unknown-provider", "oversized-key"),
+    ids=("wrong-type", "duplicate-id", "unknown-provider", "openai-plaintext", "oversized-key"),
 )
 def test_invalid_legacy_presets_fail_closed_without_modifying_source(
     tmp_path: Path,

@@ -13,6 +13,7 @@ from PySide6.QtGui import QColor, QImage
 
 import banana_prism.services.file_service as file_module
 from banana_prism import __version__
+from banana_prism.constants import OPENAI_MODELS
 from banana_prism.models import (
     EditRequest,
     EditResult,
@@ -35,6 +36,9 @@ from banana_prism.utils.paths import (
     get_app_data_dir,
     get_resource_path,
 )
+
+
+_OPENAI_REQUESTED_FIELDS = {"requested_width", "requested_height", "requested_quality", "requested_complexity"}
 
 
 def encoded_image(
@@ -143,6 +147,7 @@ def test_image_and_sidecar_commit_include_integrity_and_provenance(tmp_path: Pat
     assert metadata["actual_output_format"] == "png"
     assert metadata["actual_dpi"] == [300.0, 300.0]
     assert metadata["token_usage"] == {"input_tokens": 12, "output_tokens": 3}
+    assert _OPENAI_REQUESTED_FIELDS.isdisjoint(metadata)
     assert result.saved_path == str(image_path)
 
     # Keep the original NanaBananaStudio generation-sidecar contract while
@@ -167,6 +172,33 @@ def test_image_and_sidecar_commit_include_integrity_and_provenance(tmp_path: Pat
     second_path = service.auto_save(generation_result())
     assert second_path != image_path
     assert second_path.stem.endswith("_1")
+
+
+def test_openai_generation_sidecar_separates_requested_preset_from_actual_size(tmp_path: Path) -> None:
+    result = generation_result()
+    model = OPENAI_MODELS[1]
+    result.request.provider = "openai"
+    result.request.model_id = model.key
+    result.request.model_short_name = model.short_name
+    result.request.size = "4K"
+    result.request.ratio = "9:16"
+    result.request.openai_quality = "xhigh"
+    result.request.openai_complexity = "medium"
+
+    image_path = FileService(save_dir=tmp_path).auto_save(result)
+    metadata = json.loads(image_path.with_suffix(".json").read_text(encoding="utf-8"))
+
+    assert image_path.read_bytes() == result.image_bytes
+    assert FileService.is_complete(image_path)
+    assert metadata["provider"] == "openai"
+    assert (metadata["size"], metadata["ratio"]) == ("4K", "9:16")
+    assert (metadata["width"], metadata["height"]) == (64, 48)
+    assert {key: metadata[key] for key in _OPENAI_REQUESTED_FIELDS} == {
+        "requested_width": 2160,
+        "requested_height": 3840,
+        "requested_quality": "xhigh",
+        "requested_complexity": "medium",
+    }
 
 
 def test_long_unicode_save_root_prompt_and_collision_stay_win32_safe(
@@ -198,13 +230,39 @@ def test_long_unicode_save_root_prompt_and_collision_stay_win32_safe(
     assert FileService.is_complete(second_path)
 
 
-def test_edit_sidecar_records_actual_output_dpi_not_source_dpi(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("provider", "mask_uploaded", "reference_count"),
+    [("aihubmix", False, 2), ("openai", True, 1)],
+    ids=("legacy-guide", "openai-mask"),
+)
+def test_edit_sidecar_records_output_dpi_and_provider_transport(
+    tmp_path: Path, provider: str, mask_uploaded: bool, reference_count: int,
+) -> None:
     service = FileService(save_dir=tmp_path)
     result = edit_result()
+    if provider == "openai":
+        model = OPENAI_MODELS[0]
+        result.request.provider = provider
+        result.request.model_id = model.key
+        result.request.model_short_name = model.short_name
+        result.request.size = "custom"
+        result.request.ratio = "97:65"
+        result.request.custom_dimensions = (1552, 1040)
+        result.request.openai_quality = "max"
+        result.request.openai_complexity = "low"
+        # OpenAI converts the JPEG source to PNG, even without a wire format hint.
+        result.request.wire_source_fmt = None
+
     image_path = service.auto_save_edit(result)
     metadata = json.loads(image_path.with_suffix(".json").read_text(encoding="utf-8"))
 
     assert image_path.suffix == ".jpg"
+    assert FileService.is_complete(image_path)
+    assert metadata["schema_version"] == 1
+    assert metadata["mode"] == "edit"
+    assert metadata["edit_prompt"] == "add a hat"
+    assert metadata["source_fmt"] == "jpg"
+    assert metadata["saved_fmt"] == "jpg"
     assert metadata["source_dpi"] == [72.0, 72.0]
     assert metadata["wire_source_fmt"] == "png"
     assert metadata["saved_dpi"] == [300.0, 300.0]
@@ -213,15 +271,26 @@ def test_edit_sidecar_records_actual_output_dpi_not_source_dpi(tmp_path: Path) -
     assert metadata["requested_dpi"] == 300.0
     assert metadata["actual_output_format"] == "jpg"
     assert metadata["actual_dpi"] == [300.0, 300.0]
-    assert metadata["provider"] == "aihubmix"
-    assert metadata["model"] == "gemini-nano-banana-2.1"
-    assert metadata["model_short"] == "NanoBanana2.1"
-    assert "_NanoBanana2.1_" in image_path.name
+    assert metadata["provider"] == provider
+    assert metadata["model"] == result.request.model_id
+    assert metadata["model_short"] == result.request.model_short_name
+    assert f"_{result.request.model_short_name}_" in image_path.name
     assert metadata["preset_id"] == "preset_xyz"
     assert metadata["annotation_color"] == "green"
     assert metadata["selection_mask_format"] == "png"
-    assert metadata["selection_mask_uploaded"] is False
-    assert metadata["wire_reference_count"] == 2
+    assert metadata["selection_mask_uploaded"] is mask_uploaded
+    assert metadata["wire_reference_count"] == reference_count
+    assert (metadata["width"], metadata["height"]) == (100, 100)
+    if provider == "openai":
+        assert (metadata["size"], metadata["ratio"]) == ("custom", "97:65")
+        assert {key: metadata[key] for key in _OPENAI_REQUESTED_FIELDS} == {
+            "requested_width": 1552,
+            "requested_height": 1040,
+            "requested_quality": "max",
+            "requested_complexity": "low",
+        }
+    else:
+        assert _OPENAI_REQUESTED_FIELDS.isdisjoint(metadata)
 
 
 def test_failed_or_unsupported_reencode_does_not_invent_output_dpi(tmp_path: Path) -> None:

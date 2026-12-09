@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import base64
 import json
+from email import policy
+from email.parser import BytesParser
 
 import pytest
 from PySide6.QtCore import (QByteArray, QBuffer, QCoreApplication, QEventLoop, QIODevice,
@@ -740,3 +742,183 @@ def test_no_media_account_advice_or_replay_on_other_403s(route):
     reply.deliver(b'{"error":{"code":"async_not_enabled"}}', status=403)
     assert len(errors) == 1 and "403" in errors[0] and "async-tasks" not in errors[0]
     assert len(manager.posts) == 1 and len(manager.gets) == int(route == "media-download")
+
+
+_OPENAI_KEY = "synthetic-openai-lifecycle-key"
+_OPENAI_PROMPT = "private-offline-prompt: paint a prism"
+_OPENAI_IMAGES = "https://api.openai.com/v1/images"
+
+
+@pytest.fixture
+def openai_transport():
+    app()
+    manager = FakeManager()
+    lookups = []
+
+    def fake_lookup(host, done):
+        lookups.append(host)
+        done(["93.184.216.34"])
+
+    service = ImageService(network_manager=manager, host_lookup=fake_lookup)
+    yield service, manager, lookups
+    service.close()
+
+
+def start_openai(service: ImageService, operation: str, **overrides):
+    kwargs = dict(
+        provider="openai", api_key=_OPENAI_KEY, model_id="gpt-image-2.6-flare",
+        image_size="1K", aspect_ratio="1:1",
+    )
+    kwargs.update(overrides)
+    if operation == "generations":
+        return service.start_generation(**kwargs, prompt=_OPENAI_PROMPT)
+    mask = QImage(2, 2, QImage.Format.Format_Grayscale8)
+    mask.fill(0)
+    mask.setPixelColor(1, 0, QColor("white"))
+    target = QByteArray()
+    buffer = QBuffer(target)
+    assert buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+    assert mask.save(buffer, "PNG")
+    return service.start_edit(
+        **kwargs, edit_prompt=_OPENAI_PROMPT, original_image=png_bytes(),
+        selection_mask=bytes(target),
+    )
+
+
+def openai_output(raw: bytes) -> bytes:
+    return json.dumps({
+        "data": [{"b64_json": base64.b64encode(raw).decode("ascii")}],
+        "usage": {"input_tokens": 9, "output_tokens": 27},
+    }).encode("utf-8")
+
+
+@pytest.mark.parametrize("operation", ["generations", "edits"])
+def test_openai_service_posts_once_and_delivers_image_and_usage(openai_transport, operation):
+    service, manager, lookups = openai_transport
+    successes = []
+    terminals = []
+    service.success.connect(lambda job, result: successes.append((job, result)))
+    service.terminal.connect(lambda job, state: terminals.append((job, state)))
+
+    started = start_openai(
+        service, operation, image_size="custom", aspect_ratio="97:65",
+        custom_dimensions=(1552, 1040), quality="xhigh", complexity="low",
+    )
+    assert started.accepted and started.job_id
+    (request, body, reply), = manager.posts
+    assert request.url().toString() == f"{_OPENAI_IMAGES}/{operation}"
+    assert bytes(request.rawHeader("Authorization")) == f"Bearer {_OPENAI_KEY}".encode("ascii")
+    content_type = bytes(request.rawHeader("Content-Type"))
+    if operation == "generations":
+        assert content_type.split(b";", 1)[0] == b"application/json"
+        fields = json.loads(body)
+    else:
+        assert content_type.split(b";", 1)[0] == b"multipart/form-data"
+        multipart = BytesParser(policy=policy.default).parsebytes(
+            b"MIME-Version: 1.0\r\nContent-Type: " + content_type + b"\r\n\r\n" + body,
+        )
+        assert multipart.is_multipart() and not multipart.defects
+        fields = {
+            part.get_param("name", header="Content-Disposition"): part.get_payload(decode=True).decode("utf-8")
+            for part in multipart.iter_parts()
+            if part.get_filename() is None
+        }
+    assert (fields["size"], fields["quality"], fields["complexity"]) == ("1552x1040", "xhigh", "low")
+
+    raw = png_bytes()
+    reply.deliver(openai_output(raw))
+
+    (job, result), = successes
+    assert job == started.job_id and result.image.data == raw
+    assert (result.image.width, result.image.height) == (2, 2)
+    assert (result.input_tokens, result.output_tokens) == (9, 27)
+    assert terminals == [(started.job_id, TerminalState.SUCCESS)]
+    assert service.state is JobState.IDLE
+    assert len(manager.posts) == 1 and not manager.gets and not lookups
+
+
+def test_openai_service_cancel_aborts_edit_and_ignores_late_success(openai_transport):
+    service, manager, lookups = openai_transport
+    terminals = []
+    service.terminal.connect(lambda job, state: terminals.append((job, state)))
+
+    started = start_openai(service, "edits")
+    assert started.accepted and started.job_id
+    (_, _, reply), = manager.posts
+    assert service.cancel(started.job_id)
+    assert reply.aborted
+    reply.deliver(openai_output(png_bytes()))
+
+    assert terminals == [(started.job_id, TerminalState.CANCELLED)]
+    assert service.state is JobState.IDLE
+    assert len(manager.posts) == 1 and not manager.gets and not lookups
+
+
+@pytest.mark.parametrize("target", [f"{_OPENAI_IMAGES}/edits", "https://redirect.example.test/collect"])
+def test_openai_service_never_follows_or_replays_a_post_redirect(openai_transport, target):
+    service, manager, lookups = openai_transport
+    terminals = []
+    service.terminal.connect(lambda job, state: terminals.append((job, state)))
+
+    started = start_openai(service, "generations")
+    assert started.accepted and started.job_id
+    (request, _, reply), = manager.posts
+    assert request.attribute(QNetworkRequest.Attribute.RedirectPolicyAttribute) == (
+        QNetworkRequest.RedirectPolicy.ManualRedirectPolicy
+    )
+    reply.deliver(b"{}", status=307, redirect=target)
+    QCoreApplication.processEvents()
+
+    assert terminals == [(started.job_id, TerminalState.ERROR)]
+    assert service.state is JobState.IDLE
+    assert len(manager.posts) == 1 and not manager.gets and not lookups
+
+
+def test_openai_service_does_not_fetch_a_url_only_result(openai_transport):
+    service, manager, lookups = openai_transport
+    terminals = []
+    service.terminal.connect(lambda job, state: terminals.append((job, state)))
+
+    started = start_openai(service, "generations")
+    assert started.accepted and started.job_id
+    (_, _, reply), = manager.posts
+    reply.deliver(b'{"data":[{"url":"https://cdn.example.test/output.png"}]}')
+
+    assert terminals == [(started.job_id, TerminalState.ERROR)]
+    assert service.state is JobState.IDLE
+    assert len(manager.posts) == 1 and not manager.gets and not lookups
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_openai_service_http_errors_do_not_echo_secrets_or_retry(openai_transport, status):
+    service, manager, lookups = openai_transport
+    errors = []
+    terminals = []
+    service.error.connect(lambda job, message: errors.append((job, message)))
+    service.terminal.connect(lambda job, state: terminals.append((job, state)))
+
+    started = start_openai(service, "edits")
+    assert started.accepted and started.job_id
+    (_, _, reply), = manager.posts
+    source = base64.b64encode(png_bytes()).decode("ascii")
+    echo = f"Bearer {_OPENAI_KEY}\r\n{_OPENAI_PROMPT}\x00{source}"
+    reply.deliver(
+        json.dumps({"error": {"message": echo}}).encode("utf-8"),
+        status=status, error=QNetworkReply.NetworkError.ContentAccessDenied,
+        error_string=echo,
+    )
+    QCoreApplication.processEvents()
+
+    (job, message), = errors
+    assert job == started.job_id
+    diagnostic = json.loads(message.removeprefix("BANANAPRISM_API_ERROR:"))
+    assert diagnostic["provider"] == "openai"
+    assert diagnostic["category"] == "http" and diagnostic["status"] == status
+    display = user_error_text(message)
+    assert f"HTTP {status}" in display
+    for secret in (_OPENAI_KEY, _OPENAI_PROMPT, source):
+        assert secret not in message and secret not in display
+    assert "\r" not in display and "\n" not in display and "\x00" not in display
+    assert terminals == [(started.job_id, TerminalState.ERROR)]
+    assert service.state is JobState.IDLE
+    assert len(manager.posts) == 1 and not manager.gets and not lookups

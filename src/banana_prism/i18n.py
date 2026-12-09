@@ -30,6 +30,8 @@ _ZH_CN = {
     "model.nano_banana_3": "Gemini Nano Banana 3",
     "model.nano_banana_21": "Gemini Nano Banana 2.1",
     "model.gemini_31_flash": "Gemini 3.1 Flash Image",
+    "model.gpt_image_flare": "GPT Image 2.6 Flare · 快速迭代",
+    "model.gpt_image_sunburst": "GPT Image 2.6 Sunburst · 精细编辑",
     "application.startup_failed.title": "BananaPrism 启动失败",
     "application.startup_failed.body": (
         "BananaPrism 无法安全启动。配置迁移或凭据存储未完成，旧配置未被删除。\n\n"
@@ -73,6 +75,9 @@ _ZH_CN = {
     "error.api.timeout": "网络请求超时，请稍后重试。",
     "error.api.provider_http": "{provider} 返回 HTTP {status}：{detail}",
     "error.api.provider_http_empty": "{provider} 返回 HTTP {status}，请求未完成。",
+    "error.api.openai.401": "OpenAI 返回 HTTP 401。请检查预设中是否保存了有效的 OpenAI 项目 API Key。",
+    "error.api.openai.403": "OpenAI 返回 HTTP 403。请检查项目的模型权限；组织可能需要完成验证。",
+    "error.api.openai.429": "OpenAI 返回 HTTP 429。请检查 API 账单、配额和请求速率。程序未自动重试。",
     "error.api.async_not_enabled": (
         "AiHubMix 拒绝创建图片任务（HTTP 403，async_not_enabled）。同步出图也需要「异步任务」权限。"
         "请用 API Key 所属账户打开 {settings_url}，开启后手动重试。"
@@ -132,6 +137,10 @@ _ZH_CN = {
     "api_preset.error.missing_provider.body": "请选择 API 服务商。",
     "api_preset.error.missing_key.title": "缺少 API Key",
     "api_preset.error.missing_key.body": "新预设必须提供 API Key。",
+    "api_preset.placeholder.replace_key": "更换服务商需输入新的 API Key",
+    "api_preset.error.replace_key": "请填入新服务商的 API Key，原密钥不能跨服务商使用。",
+    "api_preset.openai_key_link": "<a href=\"{key_url}\" style=\"color: #bcb3ff;\">打开 OpenAI 项目 API Keys</a>",
+    "api_preset.openai_access": "OpenAI API 独立计费；请确认项目有对应模型权限，组织可能需要验证。",
 
     # Password dialog and console authentication.
     "password.title.security": "安全验证",
@@ -184,6 +193,12 @@ _ZH_CN = {
     "preflight.annotation_format.jpeg": "JPEG 95",
     "preflight.selection_mask.local": "本地 PNG（仅生成/校验彩色标注，不上传）",
     "preflight.wire_policy.adaptive": "原图与标注图保持同尺寸；请求超过 16 MiB 时同步等比缩小",
+    "preflight.preview.openai_mask": "选区预览（白色区域上传为透明）",
+    "preflight.selection_mask.openai": "上传同尺寸 PNG alpha 蒙版：白色选区转为透明，黑色区域转为不透明。",
+    "preflight.wire_policy.openai": (
+        "将完整源图转为 PNG（小于 50 MB），与蒙版（小于 4 MB）一起发给 OpenAI；不上传彩色标注。"
+        "蒙版是编辑指引，选区外像素也可能变化。"
+    ),
 
     # Reusable panels and preview.
     "log_panel.title": "运行日志",
@@ -278,6 +293,7 @@ _ZH_CN = {
     "main.field.api_preset": "API 预设",
     "main.field.model": "模型",
     "main.model.google_release_date": "Google 正式发布：{google_date}",
+    "main.model.openai_release_date": "OpenAI 正式发布：{release_date}",
     "main.model.aihubmix_media_access": (
         '同步出图也需为 API Key 所属账户开启「异步任务」。<br>'
         '<a href="{settings_url}" style="color: #bcb3ff;">打开 AiHubMix 账户设置</a>'
@@ -292,6 +308,29 @@ _ZH_CN = {
     "main.parameters.estimated_pixels_tooltip": (
         "模型按所选尺寸和比例生成；实际返回像素以保存后的图片为准。"
     ),
+    "openai.size.tier": "{size} 档",
+    "openai.size.custom": "自定义像素",
+    "openai.field.width": "宽度（px）",
+    "openai.field.height": "高度（px）",
+    "openai.field.quality": "画质",
+    "openai.field.complexity": "复杂度",
+    "openai.quality.auto": "自动 · auto",
+    "openai.quality.low": "低 · low",
+    "openai.quality.medium": "中 · medium",
+    "openai.quality.high": "高 · high",
+    "openai.quality.xhigh": "超高 · xhigh",
+    "openai.quality.max": "最高 · max",
+    "openai.complexity.low": "低 · low",
+    "openai.complexity.medium": "中 · medium",
+    "openai.complexity.high": "高 · high",
+    "openai.parameters.requested_pixels": "请求像素：{width} × {height} px（{ratio}）",
+    "openai.parameters.requested_pixels_tooltip": "档位与比例共同决定发送的宽 × 高。4K 档取该比例在 API 限制内的最大尺寸，并非每种比例都有 3840 px 长边。",
+    "openai.parameters.quality_tooltip": "控制渲染质量；更高画质可能增加耗时和费用。",
+    "openai.parameters.complexity_tooltip": "控制渲染前的构图规划。小范围修改可选低；密集文字或复杂布局可试高，但耗时可能更长。",
+    "openai.parameters.note": "画质影响渲染，复杂度影响构图规划。PNG/JPEG 与 DPI 只用于本地保存，不缩放图片。",
+    "openai.parameters.custom_invalid": "宽高须为 {step} 的正整数倍、各不超过 {max_edge} px，比例在 1:{aspect} 到 {aspect}:1 之间，总像素须为 {min_pixels}–{max_pixels}。",
+    "openai.error.size.title": "OpenAI 输出尺寸不符合要求",
+    "preflight.field.requested_pixels": "请求像素尺寸",
     "main.parameters.note": (
         "尺寸和比例会发送给模型；PNG/JPEG 与 DPI 仅用于本地自动保存，"
         "不会缩放模型返回的像素。所有选项都会记住上次设置。"
@@ -317,6 +356,9 @@ _ZH_CN = {
     "main.annotation.note": (
         "{color}标记会合成到网络标注副本；黑白蒙版仅在本地用于生成和校验标注，不会上传。"
     ),
+    "main.annotation.openai_note": (
+        "彩色标记仅用于画布预览；OpenAI 会收到完整源图和透明选区蒙版。蒙版不保证选区外像素不变。"
+    ),
     "main.edit.placeholder": "说明标记区域中要修改的内容…",
     "main.button.send_edit": "发送编辑请求",
     "main.card.queue": "生成队列",
@@ -337,6 +379,10 @@ _ZH_CN = {
     "main.error.prompt.generate": "请输入图片生成提示词。",
     "main.error.api.title": "未配置 API",
     "main.error.api.add_and_select": "请先在控制台添加并选择 API 预设。",
+    "main.error.api.preset_changed": "确认后 API 预设已删除或更换服务商。请检查预设与参数，再重新发送。",
+    "main.error.api.parameters": "当前模型、尺寸或比例不适用于此预设。请重新选择预设和参数。",
+    "main.error.prompt.too_long_title": "提示词过长",
+    "main.error.prompt.too_long_openai": "OpenAI 图片提示词不能超过 {limit} 个字符。",
     "main.error.source.title": "无工作图",
     "main.error.source.body": "请先导入图片，或先生成一张图片。",
     "main.error.selection.title": "未选择区域",
@@ -392,6 +438,7 @@ _ZH_CN = {
     "main.queue.snapshot_missing": "队列使用的 API 预设已不存在",
     "main.queue.model_unavailable": "队列使用的模型已不可用，任务未发送",
     "main.queue.unsupported_size": "入队尺寸不受该模型支持，任务未发送",
+    "main.queue.unsupported_ratio": "入队比例不受当前服务商支持，任务未发送",
     "main.queue.running_task_missing": "运行中的队列任务已丢失，队列已安全暂停",
     "main.queue.dispatch_failed": "队列任务未能启动",
     "main.queue.failure_pause": "连续失败 3 次，队列已自动暂停。",
@@ -416,6 +463,7 @@ _ZH_CN = {
     "main.edit.needs_source": "局部编辑需要工作图 · 点击“导入工作图”",
     "main.edit.entered_without_source": "已进入局部编辑，请先导入工作图。",
     "main.annotation.ready": "{color}标注与本地黑白蒙版已就绪",
+    "main.annotation.openai_ready": "选区已就绪，确认后将向 OpenAI 上传源图和蒙版。",
     "main.annotation.cleared": "标注已清除",
     "main.cancel.cancelling_ellipsis": "正在取消…",
     "main.cancel.cancelling": "正在取消",
@@ -511,9 +559,13 @@ def _provider_diagnostic_text(detail: str) -> str | None:
     provider = {
         "openrouter": "OpenRouter",
         "aihubmix": "AiHubMix",
+        "openai": "OpenAI",
     }.get(str(payload.get("provider", "")).casefold(), "API 服务商")
     category = str(payload.get("category", "network")).casefold()
-    raw_detail = " ".join(str(payload.get("detail", "")).split())[:300]
+    raw_detail = (
+        "" if provider == "OpenAI" and category == "http"
+        else " ".join(str(payload.get("detail", "")).split())[:300]
+    )
     detail_suffix = f" 详情：{raw_detail}" if raw_detail else ""
 
     if category == "async_not_enabled" and provider == "AiHubMix":
@@ -525,6 +577,8 @@ def _provider_diagnostic_text(detail: str) -> str | None:
             status = 0
         if not 100 <= status <= 599:
             status = 0
+        if provider == "OpenAI" and status in (401, 403, 429):
+            return tr(f"error.api.openai.{status}")
         key = "error.api.provider_http" if raw_detail else "error.api.provider_http_empty"
         return tr(key, provider=provider, status=status or "未知", detail=raw_detail)
     if category == "timeout":

@@ -5,6 +5,7 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QApplication, QDialog, QLineEdit, QMessageBox
 
@@ -27,6 +28,27 @@ def test_preset_lists_only_selected_providers_builtin_endpoints(app: QApplicatio
     for provider, media_url in (("aihubmix", AIHUBMIX_IMAGES_URL), ("openrouter", OPENROUTER_IMAGES_URL)):
         dialog.provider_combo.setCurrentIndex(dialog.provider_combo.findData(provider))
         assert dialog.endpoint_label.text().splitlines() == [API_PROVIDERS[provider].api_url, media_url]
+    dialog.close()
+
+
+def test_openai_preset_exposes_fixed_copyable_endpoints_and_project_help(app: QApplication) -> None:
+    preset = ApiPreset("images", "OpenAI Images", "openai", "api:images")
+    dialog = ApiPresetDialog(preset=preset, credential_present=True)
+
+    assert dialog.provider_combo.currentData() == "openai"
+    assert dialog.endpoint_label.text().splitlines() == [
+        "https://api.openai.com/v1/images/generations",
+        "https://api.openai.com/v1/images/edits",
+    ]
+    assert dialog.endpoint_label.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByMouse
+    assert not dialog._openai_help.isHidden()
+    help_copy = dialog._openai_help.text()
+    assert 'href="https://platform.openai.com/api-keys"' in help_copy
+    assert "独立计费" in help_copy
+    assert "组织可能需要验证" in help_copy
+
+    dialog.provider_combo.setCurrentIndex(dialog.provider_combo.findData("openrouter"))
+    assert dialog._openai_help.isHidden()
     dialog.close()
 
 

@@ -11,9 +11,22 @@ import pytest
 from PIL import Image as PILImage
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QObject, QPoint, Signal
 from PySide6.QtGui import QColor, QCloseEvent, QDesktopServices, QImage, QImageReader
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QScrollArea
+from PySide6.QtWidgets import QApplication, QDialog, QFrame, QMessageBox, QScrollArea
 
-from banana_prism.constants import DEFAULT_MODEL_KEY, MODELS
+from banana_prism.constants import (
+    DEFAULT_MODEL_KEY,
+    DEFAULT_OPENAI_MODEL_KEY,
+    MODELS,
+    OPENAI_COMPLEXITIES,
+    OPENAI_CUSTOM_SIZE,
+    OPENAI_MODELS,
+    OPENAI_PROMPT_MAX_CHARS,
+    OPENAI_QUALITIES,
+    OPENAI_RATIOS,
+    OPENAI_SIZES,
+    RATIOS,
+    SIZES,
+)
 from banana_prism.i18n import tr
 from banana_prism import __version__
 from banana_prism.models import (
@@ -225,6 +238,7 @@ def test_visible_shared_parameters_are_dispatched_exactly_without_generation_pre
     expected_wire_id = f"google/{model_key}" if provider == "openrouter" else model_key
     assert kwargs["model_id"] == request.model_id == expected_wire_id
     assert kwargs.get("api_url") is None
+    assert {"quality", "complexity", "custom_dimensions"}.isdisjoint(kwargs)
     media_notice = tr("main.job.aihubmix_images_api")
     assert (media_notice in window._log_panel.text()) == (
         provider == "aihubmix" and model_key != DEFAULT_MODEL_KEY
@@ -232,6 +246,286 @@ def test_visible_shared_parameters_are_dispatched_exactly_without_generation_pre
     assert not window._size_combo.isHidden()
     assert all(not button.isHidden() for button in window._ratio_group.buttons())
     service.cancel()
+
+
+def _openai_window(*, active: bool = True) -> tuple[MainWindow, FakeSettings, FakeImageService]:
+    settings = FakeSettings()
+    settings.presets += (ApiPreset("p3", "Official OpenAI", "openai", "api:p3"),)
+    settings.keys["p3"] = "mock-openai-key"
+    if active:
+        settings.values["active_preset_id"] = "p3"
+    service = FakeImageService()
+    return MainWindow(settings, service, None), settings, service
+
+
+def _select_preset(window: MainWindow, preset_id: str) -> None:
+    window._preset_combo.setCurrentIndex(window._preset_combo.findData(preset_id))
+
+
+def _select_ratio(window: MainWindow, ratio: str) -> None:
+    next(button for button in window._ratio_group.buttons() if button.text() == ratio).click()
+
+
+def _select_item(combo, value: str) -> None:
+    index = combo.findData(value)
+    assert index >= 0
+    combo.setCurrentIndex(index)
+
+
+def _set_custom_dimensions(window: MainWindow, width: str, height: str) -> None:
+    _select_item(window._size_combo, OPENAI_CUSTOM_SIZE)
+    window._custom_width.setText(width)
+    window._custom_height.setText(height)
+
+
+def _draw_test_selection(window: MainWindow) -> bytes:
+    source = png_bytes(97, 73)
+    window._work_bytes = source
+    window._work_fmt = "png"
+    window._preview.set_image(source)
+    canvas = window._preview.canvas
+    canvas.set_tool("brush")
+    canvas.set_brush_radius(8)
+    canvas._stroke_to(canvas.rect().center().toPointF())
+    canvas._finish_stroke()
+    assert window._preview.has_selection()
+    return source
+
+
+def test_openai_and_gemini_controls_restore_independently(app: QApplication) -> None:
+    window, settings, _service = _openai_window(active=False)
+    legacy_key = MODELS[1].key
+    openai_key = OPENAI_MODELS[1].key
+    window._model_combo.setCurrentIndex(window._model_combo.findData(legacy_key))
+    window._size_combo.setCurrentText("4K")
+    _select_ratio(window, "4:3")
+    _draw_test_selection(window)
+    assert window._preview._status.text() == tr("main.annotation.ready", color=tr("main.annotation.color.red"))
+    _select_preset(window, "p2")
+    assert not window._aihubmix_access_hint.isHidden()
+
+    _select_preset(window, "p3")
+    assert [window._model_combo.itemData(i) for i in range(window._model_combo.count())] == [
+        model.key for model in OPENAI_MODELS
+    ]
+    assert window._model_combo.currentData() == DEFAULT_OPENAI_MODEL_KEY
+    assert window._selected_ratio() == "1:1"
+    assert tuple(button.text() for button in window._ratio_group.buttons()) == OPENAI_RATIOS
+    assert tuple(window._size_combo.itemData(i) for i in range(window._size_combo.count())) == OPENAI_SIZES
+    assert window._size_combo.currentData() == "1K"
+    assert not window._openai_render_widget.isHidden()
+    for combo, choices, default in (
+        (window._openai_quality_combo, OPENAI_QUALITIES, "auto"),
+        (window._openai_complexity_combo, OPENAI_COMPLEXITIES, "high"),
+    ):
+        assert tuple(combo.itemData(i) for i in range(combo.count())) == choices
+        assert combo.currentData() == default
+    assert window._model_release_label.text() == tr("main.model.openai_release_date", release_date="2026-11-04")
+    assert window._aihubmix_access_hint.isHidden()
+    assert window._annotation_guide.text() == tr("main.annotation.openai_note")
+    assert window._preview._status.text() == tr("main.annotation.openai_ready")
+    window._model_combo.setCurrentIndex(window._model_combo.findData(openai_key))
+    _select_ratio(window, "2:3")
+    assert "1024 × 1536" in window._pixel_dimensions_label.text()
+    _set_custom_dimensions(window, "1808", "1024")
+    assert window._ratio_widget.isHidden()
+    assert not window._custom_pixels_widget.isHidden()
+    assert "1808 × 1024 px（113:64）" in window._pixel_dimensions_label.text()
+    window._custom_height.editingFinished.emit()
+    _select_item(window._openai_quality_combo, "xhigh")
+    _select_item(window._openai_complexity_combo, "low")
+    assert settings.values["last_openai_custom_dimensions"] == [1808, 1024]
+    assert settings.values["last_openai_ratio"] == "2:3"
+
+    _select_preset(window, "p1")
+    assert window._openai_render_widget.isHidden()
+    assert window._custom_pixels_widget.isHidden()
+    assert not window._ratio_widget.isHidden()
+    assert window._model_combo.currentData() == legacy_key
+    assert tuple(button.text() for button in window._ratio_group.buttons()) == RATIOS
+    assert window._size_combo.currentText() == "4K"
+    assert window._selected_ratio() == "4:3"
+    assert "4736 × 3552" in window._pixel_dimensions_label.text()
+    _select_preset(window, "p3")
+    restored = MainWindow(settings, FakeImageService())
+    for current in (window, restored):
+        assert current._preset_combo.currentData() == "p3"
+        assert current._model_combo.currentData() == openai_key
+        assert current._size_combo.currentData() == OPENAI_CUSTOM_SIZE
+        assert current._selected_output_geometry() == (OPENAI_CUSTOM_SIZE, "113:64", (1808, 1024))
+        assert current._openai_quality_combo.currentData() == "xhigh"
+        assert current._openai_complexity_combo.currentData() == "low"
+        _select_item(current._size_combo, "2K")
+        assert current._selected_ratio() == "2:3"
+        assert "1344 × 2016" in current._pixel_dimensions_label.text()
+        _select_preset(current, "p2")
+        assert current._model_combo.currentData() == legacy_key
+        assert current._size_combo.currentText() == "4K"
+        assert current._selected_ratio() == "4:3"
+        current.close()
+
+
+@pytest.mark.parametrize("model", OPENAI_MODELS, ids=lambda model: model.key)
+def test_openai_generation_uses_exact_model_and_geometry(app: QApplication, model) -> None:
+    window, _settings, service = _openai_window()
+    window._model_combo.setCurrentIndex(window._model_combo.findData(model.key))
+    _select_item(window._size_combo, "4K")
+    _select_ratio(window, "16:9")
+    _select_item(window._openai_quality_combo, "max")
+    _select_item(window._openai_complexity_combo, "medium")
+    assert "3840 × 2160" in window._pixel_dimensions_label.text()
+    window._prompt_edit.setPlainText("a glass prism on a paper background")
+
+    assert window.begin_generation()
+    request = window._current_job.request
+    kind, kwargs = service.calls[-1]
+    assert kind == "generation"
+    assert kwargs["provider"] == request.provider == "openai"
+    assert kwargs["model_id"] == request.model_id == model.key
+    assert kwargs["image_size"] == request.size == "4K"
+    assert kwargs["aspect_ratio"] == request.ratio == "16:9"
+    assert kwargs["quality"] == request.openai_quality == "max"
+    assert kwargs["complexity"] == request.openai_complexity == "medium"
+    assert kwargs["custom_dimensions"] is request.custom_dimensions is None
+    assert kwargs["api_url"] is None
+    assert tr("main.job.aihubmix_images_api") not in window._log_panel.text()
+    service.cancel()
+    window.close()
+
+
+@pytest.mark.parametrize("rebind_provider", [False, True])
+def test_openai_edit_preflight_sends_original_and_selection_only(
+    app: QApplication, monkeypatch: pytest.MonkeyPatch, rebind_provider: bool,
+) -> None:
+    window, settings, service = _openai_window()
+    # Simulate the console having been used before the modal. Its old copy must
+    # not shadow a later authoritative settings change without a console signal.
+    window._set_runtime_console_presets(settings.presets, "p3")
+    source = _draw_test_selection(window)
+    window._edit_prompt.setPlainText("replace the selected area with gold")
+    _set_custom_dimensions(window, "1792", "768")
+    _select_item(window._openai_quality_combo, "high")
+    _select_item(window._openai_complexity_combo, "low")
+    captured = []
+    key_lookups = []
+
+    def resolve(preset_id):
+        key_lookups.append(preset_id)
+        return settings.keys[preset_id]
+
+    def no_guide():
+        pytest.fail("OpenAI must not construct the Gemini color guide")
+
+    def accept(dialog) -> int:
+        assert not key_lookups
+        assert dialog.summary[tr("preflight.field.wire_source_format")] == "PNG"
+        assert dialog.summary[tr("preflight.field.selection_mask")] == tr("preflight.selection_mask.openai")
+        assert dialog.summary[tr("preflight.field.wire_policy")] == tr("preflight.wire_policy.openai")
+        assert dialog.summary[tr("preflight.field.requested_pixels")] == "1792 × 768 px"
+        assert dialog.summary[tr("openai.field.quality")] == tr("openai.quality.high")
+        assert dialog.summary[tr("openai.field.complexity")] == tr("openai.complexity.low")
+        assert tr("preflight.field.annotation_format") not in dialog.summary
+        assert len(dialog.findChildren(QFrame, "previewCard")) == 2
+        captured.append(dialog.request)
+        # Modal returns the reviewed snapshot, never the newer controls.
+        _select_item(window._size_combo, "2K")
+        _select_item(window._openai_quality_combo, "auto")
+        _select_item(window._openai_complexity_combo, "high")
+        if rebind_provider:
+            settings.presets = (*settings.presets[:2], ApiPreset("p3", "New provider", "aihubmix", "api:p3"))
+        settings.keys["p3"] = "rotated-mock-key"
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(settings, "get_api_key", resolve)
+    monkeypatch.setattr(window._preview, "get_annotated_bytes", no_guide)
+    monkeypatch.setattr("banana_prism.ui.main_window.PreflightDialog.exec", accept)
+    if rebind_provider:
+        assert not window.begin_edit()
+        assert not service.calls and not key_lookups
+        assert tr("main.error.api.preset_changed") in window._log_panel.text()
+    else:
+        assert window.begin_edit()
+        kind, kwargs = service.calls[-1]
+        request = captured[0]
+        assert kind == "edit"
+        assert request is window._current_job.request
+        assert key_lookups == ["p3"]
+        assert kwargs["api_key"] == "rotated-mock-key"
+        assert kwargs["provider"] == request.provider == "openai"
+        assert kwargs["model_id"] == request.model_id == DEFAULT_OPENAI_MODEL_KEY
+        assert kwargs["image_size"] == request.size == OPENAI_CUSTOM_SIZE
+        assert kwargs["aspect_ratio"] == request.ratio == "7:3"
+        assert kwargs["custom_dimensions"] == request.custom_dimensions == (1792, 768)
+        assert kwargs["quality"] == request.openai_quality == "high"
+        assert kwargs["complexity"] == request.openai_complexity == "low"
+        assert kwargs["original_image"] == request.source_image_bytes == source
+        assert kwargs["annotated_image"] == request.annotated_image_bytes == b""
+        assert kwargs["selection_mask"] == request.selection_mask_bytes
+        mask = QImage.fromData(kwargs["selection_mask"])
+        assert mask.size() == QImage.fromData(source).size()
+        assert mask.pixelColor(mask.width() // 2, mask.height() // 2).red() == 255
+        assert mask.pixelColor(0, 0).red() == 0
+        service.cancel()
+    window.close()
+
+
+@pytest.mark.parametrize("operation", ["generate", "enqueue", "edit"])
+def test_openai_prompt_limit_blocks_requests_before_key_lookup(
+    app: QApplication, monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
+    window, settings, service = _openai_window()
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_args: warnings.append(_args[-1]))
+    monkeypatch.setattr(settings, "get_api_key", lambda *_args: pytest.fail("must not resolve API key"))
+    prompt = "a" * (OPENAI_PROMPT_MAX_CHARS + 1)
+    if operation == "edit":
+        _draw_test_selection(window)
+        window._edit_prompt.setPlainText(prompt)
+        assert not window.begin_edit()
+    else:
+        window._prompt_edit.setPlainText(prompt)
+        if operation == "generate":
+            assert not window.begin_generation()
+        else:
+            window._on_add_queue()
+    assert not service.calls and not window._queue
+    assert warnings == [tr("main.error.prompt.too_long_openai", limit=OPENAI_PROMPT_MAX_CHARS)]
+    window.close()
+
+
+@pytest.mark.parametrize(("operation", "width", "height"), [
+    ("generate", "38400", "2160"),
+    ("enqueue", "1537", "1024"),
+    ("edit", "3840", "3840"),
+])
+def test_invalid_openai_size_does_not_send_or_lose_saved_pair(
+    app: QApplication, monkeypatch: pytest.MonkeyPatch, operation: str, width: str, height: str,
+) -> None:
+    window, settings, service = _openai_window()
+    _set_custom_dimensions(window, "1808", "1024")
+    window._custom_height.editingFinished.emit()
+    _set_custom_dimensions(window, width, height)
+    window._custom_height.editingFinished.emit()
+    assert window._custom_width.text() == width and window._custom_height.text() == height
+    assert window._pixel_dimensions_label.text() == window._openai_custom_size_help()
+    assert settings.values["last_openai_custom_dimensions"] == [1808, 1024]
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_args: warnings.append(_args[-1]))
+    monkeypatch.setattr(settings, "get_api_key", lambda *_args: pytest.fail("must not resolve API key"))
+    monkeypatch.setattr(window, "_confirm_request", lambda *_args, **_kw: pytest.fail("must not confirm"))
+    if operation == "edit":
+        _draw_test_selection(window)
+        window._edit_prompt.setPlainText("make this area brighter")
+        assert not window.begin_edit()
+    else:
+        window._prompt_edit.setPlainText("a prism on paper")
+        if operation == "generate":
+            assert not window.begin_generation()
+        else:
+            window._on_add_queue()
+    assert not service.calls and not window._queue
+    assert warnings == [window._openai_custom_size_help()]
+    window.close()
 
 
 def test_network_progress_shows_upload_generation_and_download_stages(
@@ -495,6 +789,77 @@ def test_queue_freezes_preset_id_but_pairs_current_provider_with_latest_key(
     assert window._current_job.request.model_id == kwargs["model_id"]
     assert kwargs.get("api_url") is None
     service.cancel()
+
+
+@pytest.mark.parametrize(("size", "ratio", "pair"), [
+    ("4K", "9:16", None), (OPENAI_CUSTOM_SIZE, "113:64", (1808, 1024)),
+])
+def test_openai_queue_freezes_model_geometry_and_uses_latest_openai_key(app: QApplication, size, ratio, pair) -> None:
+    window, settings, service = _openai_window()
+    if pair is None:
+        _select_item(window._size_combo, size)
+        _select_ratio(window, ratio)
+    else:
+        _set_custom_dimensions(window, str(pair[0]), str(pair[1]))
+    _select_item(window._openai_quality_combo, "low")
+    _select_item(window._openai_complexity_combo, "medium")
+    window._prompt_edit.setPlainText("queued with OpenAI")
+    window._on_add_queue()
+    frozen = window._queue[0]
+    _set_custom_dimensions(window, "1536", "864")
+    _select_item(window._size_combo, "2K")
+    _select_ratio(window, "3:2")
+    _select_item(window._openai_quality_combo, "max")
+    _select_item(window._openai_complexity_combo, "high")
+    _select_preset(window, "p2")
+    settings.keys["p3"] = "updated-mock-openai-key"
+    window._on_start_queue()
+    kind, kwargs = service.calls[-1]
+    assert kind == "generation"
+    assert kwargs["provider"] == "openai"
+    assert kwargs["model_id"] == frozen.model_key == DEFAULT_OPENAI_MODEL_KEY
+    assert frozen.size_index is None
+    assert kwargs["image_size"] == frozen.openai_size == size
+    assert kwargs["aspect_ratio"] == frozen.ratio == ratio
+    assert kwargs["custom_dimensions"] == frozen.custom_dimensions == pair
+    assert kwargs["quality"] == frozen.openai_quality == "low"
+    assert kwargs["complexity"] == frozen.openai_complexity == "medium"
+    assert kwargs["api_key"] == "updated-mock-openai-key"
+    service.cancel()
+    window.close()
+
+
+@pytest.mark.parametrize(("invalid", "error_key"), [
+    ("rebind_openai", "main.queue.model_unavailable"),
+    ("rebind_gemini", "main.queue.model_unavailable"),
+    ("size", "main.queue.unsupported_size"),
+    ("ratio", "main.queue.unsupported_ratio"),
+])
+def test_openai_queue_rejects_incompatible_changes_before_reading_key(
+    app: QApplication, monkeypatch: pytest.MonkeyPatch, invalid: str, error_key: str,
+) -> None:
+    window, settings, service = _openai_window(active=invalid != "rebind_openai")
+    window._set_runtime_console_presets(settings.presets, settings.values["active_preset_id"])
+    window._prompt_edit.setPlainText("queued before incompatible changes")
+    window._on_add_queue()
+    task = window._queue[0]
+    monkeypatch.setattr(settings, "get_api_key", lambda *_args: pytest.fail("must not resolve API key"))
+    if invalid.startswith("rebind_"):
+        provider = "openai" if invalid == "rebind_openai" else "openrouter"
+        settings.presets = tuple(
+            ApiPreset(p.preset_id, p.name, provider, p.credential_ref)
+            if p.preset_id == task.preset_id else p for p in settings.presets
+        )
+    elif invalid == "size":
+        task.openai_size = "8K"
+    else:
+        task.ratio = "4:1"
+    window._on_start_queue()
+    _process(app)
+    assert not service.calls
+    assert task.status == QueueStatus.FAILED
+    assert task.error_message == tr(error_key)
+    window.close()
 
 
 def test_queue_rejects_retired_model_without_sending_a_substitute(app: QApplication) -> None:

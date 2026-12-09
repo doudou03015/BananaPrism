@@ -51,6 +51,8 @@ def test_all_main_window_dropdowns_use_wheel_safe_control() -> None:
         "presetCombo",
         "modelCombo",
         "sizeCombo",
+        "openaiQualityCombo",
+        "openaiComplexityCombo",
         "outputFormatCombo",
         "outputDpiCombo",
         "annotationColorCombo",

@@ -510,12 +510,14 @@ class SecretStore:
             document["updated_at"] = _utc_now()
             return self.save(document), result
 
-    def get_credential(self, reference: str) -> str | None:
+    def get_credential(
+        self, reference: str, *, expected_provider: str | None = None,
+    ) -> str | None:
         if not self.exists:
             return None
         document = self.load()
         item = document["credentials"].get(reference)
-        if item is None:
+        if item is None or (expected_provider is not None and item["provider"] != expected_provider):
             return None
         value = cast(str, item["value"])
         # A credential is most likely to leak through downstream provider error

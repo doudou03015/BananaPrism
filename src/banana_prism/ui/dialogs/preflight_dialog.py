@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from banana_prism.constants import ANNOTATION_COLORS, SIZE_DIMENSIONS
+from banana_prism.constants import ANNOTATION_COLORS, OPENAI_CUSTOM_SIZE, output_dimensions
 from banana_prism.i18n import tr
 from banana_prism.models import EditRequest, GenerationRequest
 
@@ -71,13 +71,15 @@ class PreflightDialog(QDialog):
         preview_row = QHBoxLayout()
         if isinstance(request, EditRequest):
             source = self._to_image(source_image or request.source_image_bytes)
-            guide = self._to_image(annotated_image or request.annotated_image_bytes)
             mask = self._to_image(selection_mask or request.selection_mask_bytes)
             preview_row.addWidget(self._preview_card(tr("preflight.preview.source"), source))
-            preview_row.addWidget(
-                self._preview_card(tr("preflight.preview.annotation"), guide)
-            )
-            preview_row.addWidget(self._preview_card(tr("preflight.preview.mask"), mask))
+            if request.uploads_selection_mask:
+                mask_label = "preflight.preview.openai_mask"
+            else:
+                guide = self._to_image(annotated_image or request.annotated_image_bytes)
+                preview_row.addWidget(self._preview_card(tr("preflight.preview.annotation"), guide))
+                mask_label = "preflight.preview.mask"
+            preview_row.addWidget(self._preview_card(tr(mask_label), mask))
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -117,13 +119,14 @@ class PreflightDialog(QDialog):
 
     @staticmethod
     def _build_summary(request: GenerationRequest | EditRequest, preset_name: str) -> dict[str, str]:
-        dimensions = SIZE_DIMENSIONS.get(request.size, {}).get(request.ratio)
-        annotation = (
-            ANNOTATION_COLORS.get(request.annotation_color)
-            if isinstance(request, EditRequest)
-            else None
+        openai = request.provider == "openai"
+        dimensions = output_dimensions(
+            request.provider, request.size, request.ratio, custom_dimensions=request.custom_dimensions,
         )
-        return {
+        size_label = request.size
+        if openai:
+            size_label = tr("openai.size.custom") if request.size == OPENAI_CUSTOM_SIZE else tr("openai.size.tier", size=request.size)
+        summary = {
             tr("preflight.field.operation"): tr(
                 "preflight.operation.edit"
                 if isinstance(request, EditRequest)
@@ -133,45 +136,43 @@ class PreflightDialog(QDialog):
             tr("preflight.field.preset_id"): request.preset_id,
             tr("preflight.field.provider"): request.provider,
             tr("preflight.field.model"): f"{request.model_short_name} · {request.model_id}",
-            tr("preflight.field.size"): request.size,
+            tr("preflight.field.size"): size_label,
             tr("preflight.field.ratio"): request.ratio,
-            tr("preflight.field.pixel_dimensions"): (
+            tr("preflight.field.requested_pixels" if openai else "preflight.field.pixel_dimensions"): (
                 f"{dimensions[0]} × {dimensions[1]} px"
                 if dimensions is not None
                 else tr("common.not_provided")
             ),
             tr("preflight.field.output_format"): request.requested_output_format.upper(),
             tr("preflight.field.output_dpi"): f"{request.requested_dpi:g} DPI",
-            **(
-                {
-                    tr("preflight.field.source_format"): request.source_fmt.upper(),
-                    tr("preflight.field.wire_source_format"): (
-                        request.wire_source_fmt or request.source_fmt
-                    ).upper(),
-                    tr("preflight.field.source_dpi"): " × ".join(
-                        f"{value:g}" for value in request.source_dpi
-                    )
-                    if request.source_dpi
-                    else tr("common.not_provided"),
-                    tr("preflight.field.annotation_format"): tr(
-                        "preflight.annotation_format.jpeg"
-                    ),
-                    tr("preflight.field.annotation_color"): (
-                        tr(annotation.label_key)
-                        if annotation is not None
-                        else request.annotation_color
-                    ),
-                    tr("preflight.field.selection_mask"): tr(
-                        "preflight.selection_mask.local"
-                    ),
-                    tr("preflight.field.wire_policy"): tr(
-                        "preflight.wire_policy.adaptive"
-                    ),
-                }
-                if isinstance(request, EditRequest)
-                else {}
-            ),
         }
+        if openai:
+            summary[tr("openai.field.quality")] = tr(f"openai.quality.{request.openai_quality}")
+            summary[tr("openai.field.complexity")] = tr(f"openai.complexity.{request.openai_complexity}")
+        if not isinstance(request, EditRequest):
+            return summary
+        summary.update({
+            tr("preflight.field.source_format"): request.source_fmt.upper(),
+            tr("preflight.field.wire_source_format"): request.uploaded_source_format.upper(),
+            tr("preflight.field.source_dpi"): " × ".join(f"{value:g}" for value in request.source_dpi)
+            if request.source_dpi else tr("common.not_provided"),
+        })
+        if request.uploads_selection_mask:
+            summary.update({
+                tr("preflight.field.selection_mask"): tr("preflight.selection_mask.openai"),
+                tr("preflight.field.wire_policy"): tr("preflight.wire_policy.openai"),
+            })
+        else:
+            annotation = ANNOTATION_COLORS.get(request.annotation_color)
+            summary.update({
+                tr("preflight.field.annotation_format"): tr("preflight.annotation_format.jpeg"),
+                tr("preflight.field.annotation_color"): (
+                    tr(annotation.label_key) if annotation is not None else request.annotation_color
+                ),
+                tr("preflight.field.selection_mask"): tr("preflight.selection_mask.local"),
+                tr("preflight.field.wire_policy"): tr("preflight.wire_policy.adaptive"),
+            })
+        return summary
 
     @staticmethod
     def _to_image(value: QImage | bytes | None) -> QImage:

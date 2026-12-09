@@ -18,15 +18,26 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import quote, urlsplit, urlunsplit
+from uuid import uuid4
 
 from PySide6.QtCore import QByteArray, QBuffer, QIODevice, Qt
 from PySide6.QtGui import QImage, QImageReader, QPainter
 
 from banana_prism.constants import (
     AIHUBMIX_IMAGES_URL,
+    DEFAULT_OPENAI_COMPLEXITY,
+    DEFAULT_OPENAI_QUALITY,
     MAX_IMAGE_PIXELS,
     MAX_RESPONSE_BYTES,
+    OPENAI_COMPLEXITIES,
+    OPENAI_EDITS_URL,
+    OPENAI_GENERATIONS_URL,
+    OPENAI_MASK_MAX_BYTES,
+    OPENAI_PROMPT_MAX_CHARS,
+    OPENAI_QUALITIES,
+    OPENAI_SOURCE_MAX_BYTES,
     OPENROUTER_IMAGES_URL,
+    output_dimensions,
     resolve_wire_model,
 )
 
@@ -54,6 +65,7 @@ _NAT64_LOCAL_USE_PREFIX = ipaddress.ip_network("64:ff9b:1::/48")
 class Provider(str, Enum):
     OPENROUTER = "openrouter"
     AIHUBMIX = "aihubmix"
+    OPENAI = "openai"
 
 
 class ApiClientError(ValueError):
@@ -77,11 +89,14 @@ class ApiRequest:
     provider: Provider
     url: str
     headers: Mapping[str, str] = field(repr=False)
-    payload: Mapping[str, Any]
+    payload: Mapping[str, Any] = field(repr=False)
     aihubmix_media: bool = False
+    multipart_body: bytes | None = field(default=None, repr=False)
 
     @property
     def body(self) -> bytes:
+        if self.multipart_body is not None:
+            return self.multipart_body
         return json.dumps(
             self.payload, ensure_ascii=False, separators=(",", ":")
         ).encode("utf-8")
@@ -199,8 +214,19 @@ def validate_image_bytes(
     max_bytes: int = MAX_RESPONSE_BYTES,
     max_pixels: int = MAX_IMAGE_PIXELS,
 ) -> ValidatedImage:
-    """Decode enough of an image to verify format, dimensions and full validity."""
+    """Verify an image's format, dimensions and full validity."""
+    validated, _ = _read_image(data, declared_mime, max_bytes=max_bytes, max_pixels=max_pixels)
+    return validated
 
+
+def _read_image(
+    data: bytes | bytearray | memoryview,
+    declared_mime: str | None = None,
+    *,
+    max_bytes: int = MAX_RESPONSE_BYTES,
+    max_pixels: int = MAX_IMAGE_PIXELS,
+    auto_transform: bool = False,
+) -> tuple[ValidatedImage, QImage]:
     raw = bytes(data)
     if not raw:
         raise ImageValidationError("Image payload is empty")
@@ -213,6 +239,7 @@ def validate_image_bytes(
         raise ImageValidationError("Could not open image data")
     reader = QImageReader(device)
     reader.setDecideFormatFromContent(True)
+    reader.setAutoTransform(auto_transform)
     fmt = bytes(reader.format()).decode("ascii", "ignore").lower()
     if fmt == "jpg":
         fmt = "jpeg"
@@ -238,7 +265,7 @@ def validate_image_bytes(
         raise ImageValidationError(
             f"Declared image type {_mime_alias(declared_mime)!r} does not match {mime!r}"
         )
-    return ValidatedImage(raw, mime, fmt, width, height)
+    return ValidatedImage(raw, mime, fmt, decoded.width(), decoded.height()), decoded
 
 
 def decode_base64_image(
@@ -518,6 +545,129 @@ def validate_remote_image_url(
     return ensure_public_addresses(addresses)
 
 
+def _openai_fields(
+    model_id: str,
+    prompt: str,
+    image_size: str,
+    aspect_ratio: str,
+    *,
+    quality: str,
+    complexity: str,
+    custom_dimensions: tuple[int, int] | None,
+) -> dict[str, str | int]:
+    model = resolve_wire_model("openai", model_id)
+    if model is None:
+        raise ApiClientError("Unsupported OpenAI image model")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ApiClientError("Prompt is required")
+    if len(prompt) > OPENAI_PROMPT_MAX_CHARS:
+        raise ApiClientError("OpenAI image prompt exceeds 32000 characters")
+    dimensions = (
+        output_dimensions("openai", image_size, aspect_ratio, custom_dimensions=custom_dimensions)
+        if image_size in model.supported_sizes
+        else None
+    )
+    if dimensions is None:
+        raise ApiClientError("Unsupported OpenAI image size or aspect ratio")
+    if quality not in OPENAI_QUALITIES:
+        raise ApiClientError("Unsupported OpenAI image quality")
+    if complexity not in OPENAI_COMPLEXITIES:
+        raise ApiClientError("Unsupported OpenAI image complexity")
+    width, height = dimensions
+    return {
+        "model": model.key,
+        "prompt": prompt,
+        "size": f"{width}x{height}",
+        "quality": quality,
+        "complexity": complexity,
+        "output_format": "png",
+        "n": 1,
+    }
+
+
+def _openai_endpoint(api_url: str | None, expected: str) -> str:
+    if api_url is not None and api_url != expected:
+        raise ApiClientError("OpenAI Images requires its fixed official endpoint")
+    return expected
+
+
+def _encode_openai_png(image: QImage, *, limit: int, role: str) -> bytes:
+    encoded = QByteArray()
+    buffer = QBuffer(encoded)
+    if not buffer.open(QIODevice.OpenModeFlag.WriteOnly) or not image.save(buffer, "PNG"):
+        raise ImageValidationError(f"Could not encode OpenAI {role} as PNG")
+    if encoded.size() >= limit:
+        raise ImageValidationError(f"OpenAI {role} PNG exceeds the upload size limit")
+    return bytes(encoded)
+
+
+def _openai_edit_images(original: bytes, mask: bytes | None) -> tuple[bytes, bytes]:
+    if not mask:
+        raise ImageValidationError("OpenAI edit requires a selection mask")
+    if len(original) >= OPENAI_SOURCE_MAX_BYTES:
+        raise ImageValidationError("OpenAI source PNG exceeds the upload size limit")
+    _, source = _read_image(original, max_bytes=OPENAI_SOURCE_MAX_BYTES - 1, auto_transform=True)
+    _, selection = _read_image(mask, "image/png")
+    if selection.size() != source.size():
+        raise ImageValidationError("OpenAI selection mask dimensions must match the oriented source")
+    if selection.hasAlphaChannel() or not selection.isGrayscale():
+        raise ImageValidationError("OpenAI selection mask must be a binary grayscale PNG")
+
+    # The editor's authoritative mask has white for editable pixels. Ignore
+    # scanline padding (e.g. odd widths), require a non-empty selection, then
+    # invert coverage for OpenAI: 0 edits, 255 protects.
+    selection = selection.convertToFormat(QImage.Format.Format_Grayscale8)
+    if selection.isNull():
+        raise ImageValidationError("Could not normalize OpenAI selection mask")
+    pixels = selection.constBits()
+    stride = selection.bytesPerLine()
+    width = selection.width()
+    has_selection = False
+    for offset in range(0, stride * selection.height(), stride):
+        row = bytes(pixels[offset : offset + width])
+        if row.translate(None, b"\x00\xff"):
+            raise ImageValidationError("OpenAI selection mask must be a binary grayscale PNG")
+        has_selection |= b"\xff" in row
+    if not has_selection:
+        raise ImageValidationError("OpenAI selection mask has no editable pixels")
+    del pixels
+
+    source_png = _encode_openai_png(source, limit=OPENAI_SOURCE_MAX_BYTES, role="source")
+    del source
+    selection.invertPixels()
+    if not selection.reinterpretAsFormat(QImage.Format.Format_Alpha8):
+        raise ImageValidationError("Could not normalize OpenAI selection mask")
+    alpha_mask = QImage(selection.size(), QImage.Format.Format_RGBA8888)
+    if alpha_mask.isNull():
+        raise ImageValidationError("Could not normalize OpenAI selection mask")
+    alpha_mask.fill(Qt.GlobalColor.black)
+    alpha_mask.setAlphaChannel(selection)
+    mask_png = _encode_openai_png(alpha_mask, limit=OPENAI_MASK_MAX_BYTES, role="mask")
+    return source_png, mask_png
+
+
+def _openai_multipart(
+    fields: Mapping[str, str | int], source_png: bytes, mask_png: bytes
+) -> tuple[str, bytes]:
+    boundary = f"BananaPrism-{uuid4().hex}"
+    parts: list[bytes] = []
+    for name, value in fields.items():
+        parts.extend((
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'.encode("ascii"),
+            str(value).encode("utf-8"),
+            b"\r\n",
+        ))
+    for name, data in (("image", source_png), ("mask", mask_png)):
+        parts.extend((
+            (f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"; '
+             f'filename="{name}.png"\r\nContent-Type: image/png\r\n\r\n').encode("ascii"),
+            data,
+            b"\r\n",
+        ))
+    parts.append(f"--{boundary}--\r\n".encode("ascii"))
+    return f"multipart/form-data; boundary={boundary}", b"".join(parts)
+
+
 class ApiClient:
     """Build exact provider payloads and normalize their response variants."""
 
@@ -531,9 +681,21 @@ class ApiClient:
         image_size: str,
         aspect_ratio: str,
         api_url: str | None = None,
+        quality: str = DEFAULT_OPENAI_QUALITY,
+        complexity: str = DEFAULT_OPENAI_COMPLEXITY,
+        custom_dimensions: tuple[int, int] | None = None,
     ) -> ApiRequest:
         selected = _provider(provider)
         key = _validate_api_key(api_key)
+        if selected is Provider.OPENAI:
+            url = _openai_endpoint(api_url, OPENAI_GENERATIONS_URL)
+            fields = _openai_fields(
+                model_id, prompt, image_size, aspect_ratio,
+                quality=quality, complexity=complexity, custom_dimensions=custom_dimensions,
+            )
+            headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+            return ApiRequest(selected, url, headers, fields)
+
         model = resolve_wire_model(selected.value, model_id)
         if model is None:
             raise ApiClientError(f"Unsupported model ID for {selected.value}: {model_id!r}")
@@ -619,15 +781,32 @@ class ApiClient:
         model_id: str,
         edit_prompt: str,
         original_image: bytes,
-        annotated_image: bytes,
+        annotated_image: bytes | None = None,
         selection_mask: bytes | None = None,
         annotation_color: str = "red",
         image_size: str,
         aspect_ratio: str,
         api_url: str | None = None,
+        quality: str = DEFAULT_OPENAI_QUALITY,
+        complexity: str = DEFAULT_OPENAI_COMPLEXITY,
+        custom_dimensions: tuple[int, int] | None = None,
     ) -> ApiRequest:
         selected = _provider(provider)
+        if selected is Provider.OPENAI:
+            key = _validate_api_key(api_key)
+            url = _openai_endpoint(api_url, OPENAI_EDITS_URL)
+            fields = _openai_fields(
+                model_id, edit_prompt, image_size, aspect_ratio,
+                quality=quality, complexity=complexity, custom_dimensions=custom_dimensions,
+            )
+            source_png, mask_png = _openai_edit_images(original_image, selection_mask)
+            content_type, body = _openai_multipart(fields, source_png, mask_png)
+            headers = {"Authorization": f"Bearer {key}", "Content-Type": content_type}
+            return ApiRequest(selected, url, headers, fields, multipart_body=body)
+
         original = _provider_input_image(original_image)
+        if not annotated_image:
+            raise ImageValidationError("Annotation guide is required")
         annotation = _provider_input_image(annotated_image)
         mask = validate_image_bytes(selection_mask) if selection_mask else None
         if annotation.fmt != "png":
@@ -771,9 +950,11 @@ class ApiClient:
         if len(raw) > max_response_bytes:
             raise ApiProtocolError("API response exceeds the configured size limit")
         if int(status_code) != 200:
-            detail = ApiClient._error_detail(raw)
+            detail = "" if selected is Provider.OPENAI else ApiClient._error_detail(raw)
             suffix = f": {detail}" if detail else ""
             raise ApiProtocolError(f"API returned HTTP {status_code}{suffix}")
+        if selected is Provider.OPENAI:
+            return ApiClient._parse_openai_image(raw, max_response_bytes, max_image_pixels)
         if aihubmix_media:
             try:
                 task = json.loads(raw.decode("utf-8-sig"))
@@ -825,6 +1006,34 @@ class ApiClient:
         if first_error:
             raise first_error
         return ApiResult(text=text, input_tokens=input_tokens, output_tokens=output_tokens)
+
+    @staticmethod
+    def _parse_openai_image(raw: bytes, max_bytes: int, max_pixels: int) -> ApiResult:
+        try:
+            result = json.loads(raw.decode("utf-8"))
+        except (ValueError, RecursionError):
+            raise ApiProtocolError("Expected an OpenAI Images JSON response") from None
+        if not isinstance(result, dict) or result.get("error"):
+            raise ApiProtocolError("Invalid OpenAI Images response")
+        data = result.get("data")
+        if not isinstance(data, list) or not data or not isinstance(data[0], dict):
+            raise ApiProtocolError("OpenAI Images response did not contain an image")
+        encoded = data[0].get("b64_json")
+        if not isinstance(encoded, str) or not encoded:
+            raise ApiProtocolError("OpenAI Images response did not contain a base64 image")
+        try:
+            image = decode_base64_image(
+                encoded, "image/png", max_bytes=max_bytes, max_pixels=max_pixels
+            )
+        except ImageValidationError as exc:
+            raise ApiProtocolError(str(exc)) from exc
+        usage = result.get("usage")
+
+        def count(name: str) -> int:
+            value = usage.get(name) if isinstance(usage, dict) else None
+            return value if type(value) is int and value >= 0 else 0
+
+        return ApiResult(image=image, input_tokens=count("input_tokens"), output_tokens=count("output_tokens"))
 
     @staticmethod
     def _parse_image_task(task: Any, max_bytes: int, max_pixels: int) -> ApiResult:

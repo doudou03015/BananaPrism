@@ -22,6 +22,9 @@ from banana_prism.constants import (
     ANNOTATION_COLORS,
     API_PROVIDERS,
     MAX_FILENAME_LENGTH,
+    OPENAI_COMPLEXITIES,
+    OPENAI_QUALITIES,
+    output_dimensions,
 )
 from banana_prism.models import EditResult, GenerationResult
 from banana_prism.services.log_service import redact_for_display
@@ -333,6 +336,19 @@ class FileService:
             "output_dpi": list(dpi) if dpi is not None else None,
             "token_usage": self._usage(result),
         }
+        if request.provider == "openai":
+            dimensions = output_dimensions(
+                request.provider, request.size, request.ratio, custom_dimensions=request.custom_dimensions,
+            )
+            if (dimensions is None or request.openai_quality not in OPENAI_QUALITIES
+                    or request.openai_complexity not in OPENAI_COMPLEXITIES):
+                raise FileSaveError("requested OpenAI image parameters are unsupported")
+            common.update(
+                requested_width=dimensions[0],
+                requested_height=dimensions[1],
+                requested_quality=request.openai_quality,
+                requested_complexity=request.openai_complexity,
+            )
         if isinstance(result, GenerationResult):
             common["prompt"] = redact_for_display(request.prompt)
             common["fmt"] = _normalise_format(result.fmt)
@@ -345,17 +361,10 @@ class FileService:
             common["selection_mask_format"] = (
                 "png" if request.selection_mask_bytes else None
             )
-            # The mask remains useful provenance, but it is not a provider
-            # reference.  Record that distinction explicitly so older sidecar
-            # readers do not infer transport merely from the retained format.
-            common["selection_mask_uploaded"] = False
-            common["wire_reference_count"] = 2
+            common["selection_mask_uploaded"] = request.uploads_selection_mask
+            common["wire_reference_count"] = request.wire_reference_count
             common["source_fmt"] = _normalise_format(request.source_fmt)
-            common["wire_source_fmt"] = (
-                _normalise_format(request.wire_source_fmt)
-                if request.wire_source_fmt
-                else _normalise_format(request.source_fmt)
-            )
+            common["wire_source_fmt"] = _normalise_format(request.uploaded_source_format)
             common["source_dpi"] = (
                 list(request.source_dpi) if request.source_dpi is not None else None
             )

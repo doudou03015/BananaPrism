@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from banana_prism.constants import DEFAULT_MODEL_KEY
+from banana_prism.constants import DEFAULT_MODEL_KEY, OPENAI_MODELS
 from banana_prism.services.auth_service import (
     LEGACY_PBKDF2_ITERATIONS,
     PBKDF2_ITERATIONS,
@@ -92,18 +92,28 @@ def test_settings_reject_secret_fields_and_preserve_last_good_file(tmp_path: Pat
     assert b"must-not-be-written" not in before
 
 
-def test_ui_preset_metadata_is_nonsecret_and_key_resolution_is_explicit(tmp_path: Path) -> None:
-    store, settings = make_services(tmp_path)
+@pytest.mark.parametrize("provider", ["openrouter", "openai"])
+def test_ui_preset_metadata_is_nonsecret_and_key_resolution_is_explicit(
+    tmp_path: Path, provider: str,
+) -> None:
+    _, settings = make_services(tmp_path)
     preset = settings.upsert_preset(
         "Primary",
-        "openrouter",
+        provider,
         "opaque-provider-key",
         make_active=True,
     )
 
+    store, settings = make_services(tmp_path)
     assert set(preset) == {"id", "name", "provider", "credential_ref"}
+    assert preset["provider"] == provider
     assert settings.active_preset == preset
     assert settings.get_api_key(preset["id"]) == "opaque-provider-key"
+    assert store.load()["credentials"][preset["credential_ref"]] == {
+        "kind": "api_key",
+        "provider": provider,
+        "value": "opaque-provider-key",
+    }
     assert b"opaque-provider-key" not in settings.path.read_bytes()
     assert b"opaque-provider-key" not in store.path.read_bytes()
 
@@ -154,6 +164,54 @@ def test_preset_provider_change_requires_new_key_and_failed_settings_commit_roll
 
 
 @pytest.mark.parametrize(
+    ("old_provider", "new_provider"),
+    [("openrouter", "openai"), ("openai", "openrouter")],
+    ids=("to-openai", "from-openai"),
+)
+def test_openai_preset_provider_change_cannot_reuse_a_blank_key(
+    tmp_path: Path, old_provider: str, new_provider: str,
+) -> None:
+    store, settings = make_services(tmp_path)
+    key = "offline-credential-for-original-provider"
+    preset_id = "primary"
+    settings.upsert_preset("Primary", old_provider, key, preset_id=preset_id, make_active=True)
+
+    # A blank edit retains the credential only while the provider is unchanged.
+    renamed = settings.upsert_preset("Renamed", old_provider, preset_id=preset_id)
+    assert renamed["name"] == "Renamed"
+    assert settings.get_api_key(preset_id) == key
+    before_settings = settings.path.read_bytes()
+    before_secrets = store.path.read_bytes()
+
+    with pytest.raises(SettingsValidationError, match="changing provider requires a new API key"):
+        settings.upsert_preset("Renamed", new_provider, preset_id=preset_id)
+
+    settings.reload()
+    assert settings.active_preset == renamed
+    assert settings.get_api_key(preset_id) == key
+    assert settings.path.read_bytes() == before_settings
+    assert store.path.read_bytes() == before_secrets
+
+
+def test_dispatch_key_requires_current_provider_and_matching_credential(tmp_path: Path) -> None:
+    store, settings = make_services(tmp_path)
+    settings.upsert_preset("Primary", "openai", "original-openai-test-key", preset_id="primary")
+    assert settings.resolve_api_key_for_provider("primary", "openai") == "original-openai-test-key"
+    settings.upsert_preset("Primary", "openai", "rotated-openai-test-key", preset_id="primary")
+    assert settings.resolve_api_key_for_provider("primary", "openai") == "rotated-openai-test-key"
+
+    settings.upsert_preset("Primary", "aihubmix", "new-aihubmix-test-key", preset_id="primary")
+    assert settings.resolve_api_key_for_provider("primary", "openai") is None
+    assert settings.resolve_api_key_for_provider("primary", "aihubmix") == "new-aihubmix-test-key"
+
+    # Fail closed if persisted credential metadata no longer agrees with the
+    # live settings, even if the requested provider still matches the preset.
+    store.set_credential("api:primary", "openai", "not-an-aihubmix-key")
+    assert settings.resolve_api_key_for_provider("primary", "aihubmix") is None
+    assert settings.get_api_key("primary") is None
+
+
+@pytest.mark.parametrize(
     ("legacy_index", "expected_key"),
     [
         (0, DEFAULT_MODEL_KEY),
@@ -186,13 +244,19 @@ def test_v1_model_index_upgrade_keeps_presets_and_encrypted_store(
     assert json.loads(reloaded.path.read_text(encoding="utf-8")) == previous
 
 
-def test_v1_model_upgrade_does_not_rewrite_a_profile_with_broken_secret_binding(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("provider", "tampered_provider"),
+    [("openrouter", "aihubmix"), ("openai", "openrouter")],
+)
+def test_v1_model_upgrade_does_not_rewrite_a_profile_with_broken_secret_binding(
+    tmp_path: Path, provider: str, tampered_provider: str,
+) -> None:
     store, settings = make_services(tmp_path)
-    settings.upsert_preset("Primary", "openrouter", "unchanged-key", make_active=True)
+    settings.upsert_preset("Primary", provider, "unchanged-key", make_active=True)
     old = settings.as_dict()
     del old["last_model_key"]
     old["last_model_index"] = 2
-    old["api_presets"][0]["provider"] = "aihubmix"
+    old["api_presets"][0]["provider"] = tampered_provider
     before = json.dumps(old).encode("utf-8")
     settings.path.write_bytes(before)
     before_secrets = store.path.read_bytes()
@@ -203,13 +267,125 @@ def test_v1_model_upgrade_does_not_rewrite_a_profile_with_broken_secret_binding(
     assert store.path.read_bytes() == before_secrets
 
 
-def test_model_key_roundtrips_and_unknown_preference_falls_back(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param(AuthenticatedTestBackend(), id="test-backend"),
+        pytest.param(
+            None, marks=pytest.mark.skipif(os.name != "nt", reason="Windows DPAPI integration"),
+            id="windows-dpapi",
+        ),
+    ],
+)
+def test_pre_openai_profile_loads_with_independent_provider_preferences(
+    tmp_path: Path, backend: AuthenticatedTestBackend | None,
+) -> None:
+    store = SecretStore(tmp_path, backend=backend)
+    settings = SettingsService(tmp_path, secret_store=store, auto_migrate=False)
+    preset = settings.upsert_preset("Gemini", "aihubmix", "existing-key", make_active=True)
+    openai_prefs = {
+        "last_openai_model_key": OPENAI_MODELS[1].key,
+        "last_openai_size": "custom",
+        "last_openai_ratio": "9:21",
+        "last_openai_quality": "xhigh",
+        "last_openai_complexity": "low",
+        "last_openai_custom_dimensions": [3840, 2160],
+    }
+    old_profile = settings.as_dict()
+    assert openai_prefs.keys().isdisjoint(old_profile)
+    old_profile.update(last_model_key="gemini-nano-banana-2.1", last_size_index=2, last_ratio="16:9")
+    old_bytes = json.dumps(old_profile).encode("utf-8")
+    settings.path.write_bytes(old_bytes)
+    old_secrets = store.path.read_bytes()
+
+    reloaded = SettingsService(tmp_path, secret_store=store, auto_migrate=False)
+    assert reloaded.as_dict() == old_profile
+    assert reloaded.active_preset == preset
+    assert reloaded.get_api_key(preset["id"]) == "existing-key"
+    assert reloaded.path.read_bytes() == old_bytes
+
+    reloaded.set_many(openai_prefs)
+    reloaded.reload()
+    assert reloaded.as_dict() == (old_profile | openai_prefs)
+
+    gemini_updates = {"last_model_key": DEFAULT_MODEL_KEY, "last_size_index": 1, "last_ratio": "4:3"}
+    reloaded.set_many(gemini_updates)
+    reloaded.reload()
+    assert reloaded.as_dict() == (old_profile | openai_prefs | gemini_updates)
+    assert reloaded.get_api_key(preset["id"]) == "existing-key"
+    assert store.path.read_bytes() == old_secrets
+
+
+def test_invalid_openai_choices_fall_back_without_disturbing_other_preferences(tmp_path: Path) -> None:
+    _, settings = make_services(tmp_path)
+    valid_profile = settings.as_dict() | {
+        "last_model_key": "gemini-nano-banana-2.1",
+        "last_size_index": 1,
+        "last_ratio": "4:3",
+        "last_openai_custom_dimensions": [1792, 768],
+    }
+    invalid = {
+        "last_openai_model_key": "gemini-3.1-flash-image",
+        "last_openai_size": ["4K"],
+        "last_openai_ratio": "7:3",  # A valid custom aspect, not a saved preset ratio.
+        "last_openai_quality": "MAX",
+        "last_openai_complexity": "auto",
+    }
+    settings.path.write_text(json.dumps(valid_profile | invalid), encoding="utf-8")
+
+    settings.reload()
+
+    assert settings.as_dict() == valid_profile | {
+        "last_openai_model_key": "gpt-image-2.6-flare",
+        "last_openai_size": "1K",
+        "last_openai_ratio": "1:1",
+        "last_openai_quality": "auto",
+        "last_openai_complexity": "high",
+    }
+
+
+@pytest.mark.parametrize(
+    "dimensions",
+    [
+        pytest.param(None, id="null"),
+        pytest.param({"width": 1024, "height": 1024}, id="not-a-pair"),
+        pytest.param([1024], id="missing-height"),
+        pytest.param([1024.0, 1024], id="float"),
+        pytest.param([1024, "1024"], id="string"),
+        pytest.param([True, 1024], id="bool"),
+        pytest.param([1025, 1024], id="off-grid"),
+        pytest.param([3856, 1936], id="oversize-edge"),
+        pytest.param([1008, 640], id="below-minimum-area"),
+        pytest.param([2880, 2896], id="above-maximum-area"),
+        pytest.param([1552, 512], id="too-wide"),
+    ],
+)
+def test_invalid_stored_openai_custom_dimensions_fall_back(tmp_path: Path, dimensions: object) -> None:
+    _, settings = make_services(tmp_path)
+    profile = settings.as_dict() | {"last_openai_size": "custom", "last_openai_quality": "max"}
+    settings.path.write_text(
+        json.dumps(profile | {"last_openai_custom_dimensions": dimensions}), encoding="utf-8",
+    )
+
+    settings.reload()
+
+    assert settings.as_dict() == profile | {"last_openai_custom_dimensions": [1536, 1024]}
+
+
+@pytest.mark.parametrize(
+    "unsupported_key",
+    ["gemini-2.5-flash-image", OPENAI_MODELS[0].key],
+    ids=("retired", "openai"),
+)
+def test_model_key_roundtrips_and_unknown_preference_falls_back(
+    tmp_path: Path, unsupported_key: str,
+) -> None:
     _, settings = make_services(tmp_path)
     settings.last_model_key = "gemini-nano-banana-2.1"
     settings.reload()
     assert settings.last_model_key == "gemini-nano-banana-2.1"
     assert "last_model_index" not in settings.as_dict()
-    settings.last_model_key = "gemini-2.5-flash-image"
+    settings.last_model_key = unsupported_key
     settings.reload()
     assert settings.last_model_key == DEFAULT_MODEL_KEY
 
